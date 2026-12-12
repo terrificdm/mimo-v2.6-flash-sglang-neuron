@@ -1,8 +1,15 @@
-# Secrets and environment
+# Secrets, credentials and environment
 *.pem
 *.key
+*.ppk
+*.p12
+*.pfx
 .env
 .env.*
+.aws/
+credentials
+.netrc
+.git-credentials
 
 # Model weights and tensor dumps (download instead; never commit)
 *.safetensors
