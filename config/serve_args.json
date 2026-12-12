@@ -1,0 +1,221 @@
+{
+ "description": "Launch configurations of MiMo-V2.6-Flash-MOPD on one trn2.48xlarge with SGLang 43881a7 (in the base image) and the patched sglang-neuron plugin. scripts/serve.sh renders one profile and one speculative option into the full command (scripts/render_serve_args.py): launch + common_args + profiles.<p>.args + the option's args + tail_args; the environment is env, then profiles.<p>.env (a null value removes the variable), then cache_env. ${HF_SNAPSHOT} = the checkpoint directory, ${CACHE_DIR} = the compile-cache directory of the configuration (both as the container sees them). Every graph-affecting value here changes the compiled graphs: a changed value means a cold compile and new HBM measurements (docs/configuration.md).",
+ "schema": 1,
+ "validated": {
+  "plugin": "sgl-project/sglang-neuron 4e2432622bfab2c6663d12286a6813ef1a40bfe6 + patches/sglang-neuron/0001-0004, tree 995208da539cb1e3f013139fda80b6b564e759a9",
+  "sglang": "43881a7 (in the base image)"
+ },
+ "image": {
+  "base": "public.ecr.aws/neuron/pytorch-inference-sglang-neuron@sha256:a68587706e73cb4c831c81a6f839a104ae4d12321ab066318f92532b46af6d9a",
+  "dockerfile": "docker/Dockerfile",
+  "note": "Built by scripts/build_image.sh: the base image plus openai 2.8.0 (/v1/responses), torchaudio 2.11.1 and decord 0.6.0 (audio and video decoding), all pip install --no-deps --require-hashes."
+ },
+ "default_profile": "1m",
+ "launch": [
+  "python3",
+  "-m",
+  "sglang.launch_server"
+ ],
+ "env": {
+  "TORCH_NEURONX_NEFF_CACHE_LOCK_TIMEOUT": "14400",
+  "SGLANG_NEURON_SAMPLER": "topk_topp",
+  "SGLANG_NEURON_MAX_TOP_LOGPROBS": "20",
+  "SGLANG_NEURON_HYBRID_SWA_RADIX": "1",
+  "SGLANG_NEURON_MIMO_PROMPT_LP": "20"
+ },
+ "cache_env": {
+  "CACHE_DIR": "${CACHE_DIR}",
+  "TORCH_NEURONX_NEFF_CACHE_DIR": "${CACHE_DIR}/neff",
+  "TORCH_NEURONX_HLO_CACHE_DIR": "${CACHE_DIR}/hlo",
+  "NKI_COMPILE_CACHE_URL": "${CACHE_DIR}/nki",
+  "HF_HUB_OFFLINE": "1"
+ },
+ "common_args": [
+  "--model-path",
+  "${HF_SNAPSHOT}",
+  "--trust-remote-code",
+  "--tp-size",
+  "64",
+  "--ep-size",
+  "64"
+ ],
+ "tail_args": [
+  "--host",
+  "127.0.0.1",
+  "--port",
+  "30000"
+ ],
+ "profiles": {
+  "1m": {
+   "description": "Default: 1M context; text, image, video (without an audio track) and audio in the same server; prefix caching (hybrid SWA radix); up to 8 running requests; MTP k=3 (overlap schedule); device sampler topk_topp; top logprobs <= 20; prompt logprobs. KV pool 1,114,112 tokens: while one 1M-token request is resident, the other requests share about 65,536 tokens. Sliding-window pool 38,912 tokens (--swa-full-tokens-ratio 0.035), 1.57 times the 24,768-token demand of 8 requests with MTP and radix checkpoints. The per-core HBM headroom while serving is about 2.49 GiB, below the 2.5 GiB warning line (docs/limitations.md); do not raise --max-total-tokens, --swa-full-tokens-ratio, the encoder cache or the concurrency.",
+   "args": [
+    "--context-length",
+    "1048576",
+    "--chunked-prefill-size",
+    "8192",
+    "--max-running-requests",
+    "8",
+    "--max-total-tokens",
+    "1114112",
+    "--mem-fraction-static",
+    "0.65",
+    "--swa-full-tokens-ratio",
+    "0.035",
+    "--page-size",
+    "128",
+    "--reasoning-parser",
+    "mimo",
+    "--tool-call-parser",
+    "mimo",
+    "--enable-multimodal"
+   ],
+   "encoder_cache": "224 blocks x 512 rows (the default; SGLANG_NEURON_MIMO_ENC_CACHE_BLOCKS not set): one media item up to 114,688 embedding tokens; the media items touched by one 8192-token prefill chunk use at most 224 blocks",
+   "speculative": {
+    "default": "mtp3",
+    "options": {
+     "mtp3": {
+      "args": [
+       "--speculative-algorithm",
+       "EAGLE",
+       "--speculative-num-steps",
+       "3",
+       "--speculative-eagle-topk",
+       "1",
+       "--speculative-num-draft-tokens",
+       "4"
+      ]
+     },
+     "off": {
+      "args": [],
+      "note": "Offered but not measured in this release's validation runs (the MTP k=3 option is)."
+     }
+    },
+    "not_offered": {
+     "mtp1": "not validated on 1m (k=1 and 2 are offered on 8k)",
+     "mtp2": "not validated on 1m (k=1 and 2 are offered on 8k)",
+     "dflash": "not validated on 1m: the DFlash KV needs about 2.9 GiB per core, more than the 1m headroom"
+    }
+   }
+  },
+  "8k": {
+   "description": "8K context, up to 32 running requests; otherwise as 1m (multimodal, prefix caching, MTP k=3, topk_topp, top logprobs <= 20, prompt logprobs). DFlash (k=7) is offered only on this profile, as an option.",
+   "args": [
+    "--context-length",
+    "8192",
+    "--chunked-prefill-size",
+    "2048",
+    "--max-running-requests",
+    "32",
+    "--max-total-tokens",
+    "262144",
+    "--mem-fraction-static",
+    "0.65",
+    "--page-size",
+    "128",
+    "--reasoning-parser",
+    "mimo",
+    "--tool-call-parser",
+    "mimo",
+    "--enable-multimodal"
+   ],
+   "encoder_cache": "16 blocks x 512 rows (the default): one media item up to 8,192 embedding tokens; the media items touched by one 2048-token prefill chunk use at most 16 blocks",
+   "speculative": {
+    "default": "mtp3",
+    "options": {
+     "mtp3": {
+      "args": [
+       "--speculative-algorithm",
+       "EAGLE",
+       "--speculative-num-steps",
+       "3",
+       "--speculative-eagle-topk",
+       "1",
+       "--speculative-num-draft-tokens",
+       "4"
+      ]
+     },
+     "mtp1": {
+      "args": [
+       "--speculative-algorithm",
+       "EAGLE",
+       "--speculative-num-steps",
+       "1",
+       "--speculative-eagle-topk",
+       "1",
+       "--speculative-num-draft-tokens",
+       "2"
+      ],
+      "note": "Validated on the text-only variant of this profile."
+     },
+     "mtp2": {
+      "args": [
+       "--speculative-algorithm",
+       "EAGLE",
+       "--speculative-num-steps",
+       "2",
+       "--speculative-eagle-topk",
+       "1",
+       "--speculative-num-draft-tokens",
+       "3"
+      ],
+      "note": "Validated on the text-only variant of this profile."
+     },
+     "dflash": {
+      "args": [
+       "--speculative-algorithm",
+       "DFLASH",
+       "--speculative-draft-model-path",
+       "${HF_SNAPSHOT}/dflash",
+       "--speculative-num-draft-tokens",
+       "8"
+      ],
+      "note": "Optional (the default is mtp3). --speculative-num-draft-tokens 8 is the block size of dflash/config.json (bonus token + 7 drafts, k=7); the plugin accepts 8 or no value. On natural text at concurrency 1 it raised the output throughput less than MTP k=3, and requests with structured output are not drafted (docs/speculative-decoding.md). Validated on the text-only variant of this profile."
+     },
+     "off": {
+      "args": [],
+      "note": "Validated on the text-only variant of this profile."
+     }
+    }
+   }
+  },
+  "8k-host": {
+   "description": "Text only, SGLang's own sampler on the host for every request, no speculative decoding, overlap schedule off; slower than the default profiles. The default profiles already serve penalties, logit_bias, min_new_tokens, structured output and constrained tool_choice per request through a host fallback; use this profile only to keep such requests away from latency-sensitive traffic (docs/limitations.md).",
+   "args": [
+    "--context-length",
+    "8192",
+    "--chunked-prefill-size",
+    "2048",
+    "--max-running-requests",
+    "32",
+    "--max-total-tokens",
+    "262144",
+    "--mem-fraction-static",
+    "0.65",
+    "--page-size",
+    "128",
+    "--reasoning-parser",
+    "mimo",
+    "--tool-call-parser",
+    "mimo",
+    "--skip-server-warmup",
+    "--disable-overlap-schedule"
+   ],
+   "env": {
+    "SGLANG_NEURON_SAMPLER": "host",
+    "SGLANG_NEURON_MAX_TOP_LOGPROBS": null,
+    "SGLANG_NEURON_MIMO_PROMPT_LP": null
+   },
+   "speculative": {
+    "default": "off",
+    "options": {
+     "off": {
+      "args": []
+     }
+    }
+   }
+  }
+ },
+ "variants_documented_only": {
+  "1m_c4": "The vLLM Neuron deployment's 1m_c4 profile (4 running requests) is not offered: --max-running-requests changes the compiled graphs and needs a cold compile and new HBM measurements."
+ }
+}

@@ -1,0 +1,76 @@
+{
+ "description": "Pinned sources of this deployment. scripts/setup_source.sh clones sglang_neuron.url, checks out base_commit, checks every patch file against its sha256, applies them in order with git am and requires the resulting HEAD^{tree} to equal expected_tree. scripts/pull_image.sh pulls base_image by digest; scripts/build_image.sh builds the serving image from derived_image.dockerfile and checks python_packages inside it.",
+ "schema": 1,
+ "sglang_neuron": {
+  "url": "https://github.com/sgl-project/sglang-neuron",
+  "base_commit": "4e2432622bfab2c6663d12286a6813ef1a40bfe6",
+  "patches_dir": "patches/sglang-neuron",
+  "patches": [
+   {"file": "0001-sglang-neuron-framework-changes-for-MiMo-V2.6-Flash.patch", "sha256": "461e43c28355812f1b4b11280b2913c873c70998662bcba011a02776eb82ed8a"},
+   {"file": "0002-mimo_v2-MiMo-V2.6-Flash-model-package-NKI-kernels-an.patch", "sha256": "4655560cb2524c3199b05fff3ef447c62fe2f0f8ff18795a3f25506b32a84d7a"},
+   {"file": "0003-mimo_v2-multimodal-input-and-speculative-decoding.patch", "sha256": "24c0df5c974c6a1c8e46f608db3bcc0fdeb7d4f7f90f2cc91d030031b4331f2a"},
+   {"file": "0004-mimo_v2-CPU-and-device-tests.patch", "sha256": "b83a1a4188a69fd35f14dd4f86ffdc9ccb7e50f1853fed073146149baab253bf"}
+  ],
+  "expected_tree": "995208da539cb1e3f013139fda80b6b564e759a9",
+  "note": "4 patches made with git format-patch --zero-commit relative to base_commit"
+ },
+ "base_image": {
+  "repository": "public.ecr.aws/neuron/pytorch-inference-sglang-neuron",
+  "digest": "sha256:a68587706e73cb4c831c81a6f839a104ae4d12321ab066318f92532b46af6d9a",
+  "tag": "v0.1.0-neuron-py314-sdk-2.33.0-ubuntu26.04",
+  "contents": "SGLang 43881a7, the sglang-neuron plugin (replaced at container start by the patched checkout), Neuron SDK 2.33.0, Python 3.14"
+ },
+ "derived_image": {
+  "dockerfile": "docker/Dockerfile",
+  "dockerfile_sha256": "4c879ed9968ad72abdb4de5343ece928f29beb614edd2786916ba0924dc749a3",
+  "default_tag": "mimo-sglang-neuron:openai-2.8.0-mm",
+  "note": "A locally built image Id depends on the build; scripts/build_image.sh records it in $RUN_DIR/image.json"
+ },
+ "python_packages": [
+  {
+   "name": "openai",
+   "version": "2.8.0",
+   "source": "PyPI",
+   "wheel": "openai-2.8.0-py3-none-any.whl",
+   "sha256": "ba975e347f6add2fe13529ccb94d54a578280e960765e5224c34b08d7e029ddf",
+   "install": "pip install --no-deps --require-hashes",
+   "reason": "SGLang 43881a7 pins openai==2.8.0 (python/pyproject.toml); with the base image's 2.6.1 SGLang disables /v1/responses"
+  },
+  {
+   "name": "torchaudio",
+   "version": "2.11.1",
+   "source": "PyPI",
+   "wheel": "torchaudio-2.11.1-py3-none-manylinux_2_28_x86_64.whl",
+   "sha256": "0173b5b51e1368aa88de3cbe4e98508b5e9df4d8d59356c4e1fbc830c96191ef",
+   "install": "pip install --no-deps --require-hashes --only-binary=:all:",
+   "reason": "audio log-mel and resampling (SGLang's mimo_audio processor needs torchaudio)"
+  },
+  {
+   "name": "decord",
+   "version": "0.6.0",
+   "source": "PyPI",
+   "wheel": "decord-0.6.0-py3-none-manylinux2010_x86_64.whl",
+   "sha256": "51997f20be8958e23b7c4061ba45d0efcd86bffd5fe81c695d0befee0d442976",
+   "install": "pip install --no-deps --require-hashes --only-binary=:all:",
+   "reason": "video decoding (a backend of SGLang's VideoDecoderWrapper; the wheel bundles FFmpeg)"
+  }
+ ],
+ "sglang": {
+  "commit": "43881a7",
+  "source": "in the base image (not rebuilt, not patched)"
+ },
+ "host": {
+  "instance_type": "trn2.48xlarge",
+  "ami": "Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.33.1",
+  "os": "Ubuntu 24.04.5 LTS",
+  "neuron_driver": "2.31.8.0",
+  "neuron_runtime_lib": "2.35.33.0",
+  "neuron_tools": "2.33.38.0",
+  "note": "versions of the host on which this release was validated; scripts/check_host.sh reports others"
+ },
+ "weights": {
+  "lock_file": "weights.lock.json",
+  "repo": "XiaomiMiMo/MiMo-V2.6-Flash-MOPD",
+  "revision": "b12f5573350bb1704513fcf119fca48e498b0423"
+ }
+}

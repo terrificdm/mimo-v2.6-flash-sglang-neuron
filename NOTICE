@@ -1,0 +1,74 @@
+mimo-v2.6-flash-sglang-neuron
+Copyright 2026 The mimo-v2.6-flash-sglang-neuron Authors
+
+This project is licensed under the Apache License, Version 2.0 (see LICENSE).
+It contains code adapted from, or written with reference to, the third-party projects listed below.
+
+-------------------------------------------------------------------------------
+1. sgl-project/sglang-neuron  (Apache License 2.0)
+   https://github.com/sgl-project/sglang-neuron  (commit 4e2432622bfab2c6663d12286a6813ef1a40bfe6)
+-------------------------------------------------------------------------------
+  patches/sglang-neuron/*.patch are changes to sglang-neuron and contain context lines of its source files.
+  sglang-neuron itself is not redistributed here: scripts/setup_source.sh clones it from GitHub at the pinned
+  commit and applies the patches. The MiMo-V2 model package, its NKI kernels and operators follow the structure of
+  the existing sglang-neuron model packages.
+
+-------------------------------------------------------------------------------
+2. SGLang  (Apache License 2.0)
+   https://github.com/sgl-project/sglang  (commit 43881a7)
+-------------------------------------------------------------------------------
+  Runtime dependency, contained in the official SGLang Neuron container image (see 4); no SGLang source is copied.
+  The patches add runtime hooks (sglang_neuron/sglang_patches/) that wrap a few SGLang functions; each hook checks
+  the wrapped function's source when it is installed. The MiMo-V2 processors, the mimo reasoning / tool parsers,
+  the OpenAI-compatible server and bench_serving are used unmodified.
+
+-------------------------------------------------------------------------------
+3. NKI library of the AWS Neuron SDK  (Apache License 2.0)
+-------------------------------------------------------------------------------
+  sglang_neuron/nki/mimo_v2/moe_expert_kernels.py (added by the patches) contains copies of nkilib MoE kernel
+  functions (moe_tkg, moe_cte) installed with the Neuron SDK in the base image, "Portions copyright Amazon.com, Inc.
+  or its affiliates"; each copied function is marked, and every change in it is marked "CHANGED". Other nkilib
+  kernels are called, not copied.
+
+-------------------------------------------------------------------------------
+4. AWS Neuron SGLang container image
+   public.ecr.aws/neuron/pytorch-inference-sglang-neuron (digest pinned in sources.lock.json)
+-------------------------------------------------------------------------------
+  Used as the base image of docker/Dockerfile; not redistributed. Its contents are subject to their own licenses.
+  docker/Dockerfile adds openai 2.8.0 (Apache License 2.0), torchaudio 2.11.1 (BSD-2-Clause) and decord 0.6.0
+  (Apache License 2.0) from PyPI.
+
+-------------------------------------------------------------------------------
+5. XiaomiMiMo/MiMo-V2.6-Flash-MOPD  (model repository card: MIT License)
+   https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-MOPD  (revision b12f5573350bb1704513fcf119fca48e498b0423)
+   Copyright 2026 Xiaomi Corporation.
+-------------------------------------------------------------------------------
+  The text backbone, vision encoder, audio towers, MTP and DFlash draft modules in the patches follow the maths of
+  the model's remote code (modeling_mimo_v2.py, Apache License 2.0 header); they are independent implementations
+  for sglang-neuron. Model weights are not included and are subject to the model repository's license.
+
+-------------------------------------------------------------------------------
+6. terrificdm/mimo-v2.6-flash-vllm-neuron-pytorch-native  (Apache License 2.0)
+   https://github.com/terrificdm/mimo-v2.6-flash-vllm-neuron-pytorch-native
+-------------------------------------------------------------------------------
+  The vLLM Neuron deployment of the same model, by the same authors. The NKI attention kernels added by the patches
+  (sglang_neuron/nki/mimo_v2/attention_prefill.py and attention_decode_pm.py) and parts of the attention operator
+  inputs (sglang_neuron/ops/mimo_v2/attention.py) are ported from its MiMo-V2 model package for vllm-neuron
+  (vllm_neuron/_kernels/mimo_v2/, vllm_neuron/model/mimo_v2/attention_nki.py), changed for the 128-token KV page.
+  Copied, then adapted for SGLang: the layout
+  of this repository and of its scripts, scripts/verify_weights.py, weights.lock.json, the HTTP clients
+  scripts/api_tests/{ask,common,needle,prefix_cache_test,smoke,task_eval}.py, the repository checks scripts/dev/*,
+  the workloads of scripts/run_bench.sh, the test media in assets/ and the evaluation data in data/task_eval/
+  (see 7).
+
+-------------------------------------------------------------------------------
+7. Test media and evaluation data
+-------------------------------------------------------------------------------
+  assets/audio/jfk.wav: excerpt of the 1961 inaugural address of John F. Kennedy (a work of the U.S.
+      federal government, public domain), from the Hugging Face dataset Xenova/transformers.js-docs, resampled.
+  All other files in assets/ are synthetic (rendered digits, shapes and tones).
+  data/task_eval/gsm8k_test_200_seed0.jsonl: 200 questions of the GSM8K test split (MIT License,
+      https://github.com/openai/grade-school-math), selected with random.Random(0).
+  data/task_eval/mmlu_test_200_seed0.jsonl: 200 questions of the MMLU test split (MIT License,
+      https://github.com/hendrycks/test), selected with random.Random(0).
+  data/natural_prompts.json: 32 prompts written for this project.

@@ -1,0 +1,248 @@
+{
+ "profile": "8k",
+ "speculative": "MTP k=3",
+ "plugin_tree_hash": "995208da539cb1e3f013139fda80b6b564e759a9",
+ "client": "python3 -m sglang.bench_serving --backend sglang --dataset-name random-ids --tokenize-prompt --random-range-ratio 1.0 --warmup-requests 0 --flush-cache (cache flushed before every repeat)",
+ "ready_seconds_cached": 3513,
+ "ready_seconds_empty_cache": 4475,
+ "bench": {
+  "W1": {
+   "workload": {
+    "input": 512,
+    "output": 128,
+    "concurrency": 1,
+    "prompts": 8,
+    "seed": 0
+   },
+   "median": {
+    "mean_ttft_ms": 391.83020388009027,
+    "median_ttft_ms": 393.5186630114913,
+    "p90_ttft_ms": 455.2097720094025,
+    "p99_ttft_ms": 456.06403313810006,
+    "mean_tpot_ms": 16.2033447657765,
+    "median_tpot_ms": 14.786504047251798,
+    "mean_itl_ms": 16.250919240714406,
+    "median_itl_ms": 12.252565997187048,
+    "output_throughput": 52.05199382228545,
+    "duration": 19.67263739206828,
+    "accept_length": 3.125
+   },
+   "min": {
+    "mean_ttft_ms": 390.88958615320735,
+    "median_ttft_ms": 390.9687955165282,
+    "p90_ttft_ms": 454.3416400323622,
+    "p99_ttft_ms": 455.08100170758553,
+    "mean_tpot_ms": 15.213627989017075,
+    "median_tpot_ms": 13.97455035017686,
+    "mean_itl_ms": 15.258497390059455,
+    "median_itl_ms": 11.599148012464866,
+    "output_throughput": 51.27944580182421,
+    "duration": 18.661588207934983,
+    "accept_length": 3.125
+   },
+   "max": {
+    "mean_ttft_ms": 395.2320426469669,
+    "median_ttft_ms": 394.98697203816846,
+    "p90_ttft_ms": 462.5966749503277,
+    "p99_ttft_ms": 468.8159422983881,
+    "mean_tpot_ms": 16.4697619733001,
+    "median_tpot_ms": 15.371414869895395,
+    "mean_itl_ms": 16.51831761612543,
+    "median_itl_ms": 12.844898010371253,
+    "output_throughput": 54.872071368748294,
+    "duration": 19.969014563015662,
+    "accept_length": 3.125
+   },
+   "repeats": [
+    {
+     "mean_ttft_ms": 390.88958615320735,
+     "median_ttft_ms": 390.9687955165282,
+     "p90_ttft_ms": 455.2097720094025,
+     "p99_ttft_ms": 456.06403313810006,
+     "mean_tpot_ms": 15.213627989017075,
+     "median_tpot_ms": 13.97455035017686,
+     "mean_itl_ms": 15.258497390059455,
+     "median_itl_ms": 11.599148012464866,
+     "output_throughput": 54.872071368748294,
+     "accept_length": 3.125,
+     "completed": 8,
+     "duration": 18.661588207934983,
+     "server_prefill_tokens": 4096,
+     "server_cached_tokens": 0
+    },
+    {
+     "mean_ttft_ms": 391.83020388009027,
+     "median_ttft_ms": 393.5186630114913,
+     "p90_ttft_ms": 454.3416400323622,
+     "p99_ttft_ms": 455.08100170758553,
+     "mean_tpot_ms": 16.2033447657765,
+     "median_tpot_ms": 14.786504047251798,
+     "mean_itl_ms": 16.250919240714406,
+     "median_itl_ms": 12.252565997187048,
+     "output_throughput": 52.05199382228545,
+     "accept_length": 3.125,
+     "completed": 8,
+     "duration": 19.67263739206828,
+     "server_prefill_tokens": 4096,
+     "server_cached_tokens": 0
+    },
+    {
+     "mean_ttft_ms": 395.2320426469669,
+     "median_ttft_ms": 394.98697203816846,
+     "p90_ttft_ms": 462.5966749503277,
+     "p99_ttft_ms": 468.8159422983881,
+     "mean_tpot_ms": 16.4697619733001,
+     "median_tpot_ms": 15.371414869895395,
+     "mean_itl_ms": 16.51831761612543,
+     "median_itl_ms": 12.844898010371253,
+     "output_throughput": 51.27944580182421,
+     "accept_length": 3.125,
+     "completed": 8,
+     "duration": 19.969014563015662,
+     "server_prefill_tokens": 4096,
+     "server_cached_tokens": 0
+    }
+   ]
+  },
+  "W2": {
+   "workload": {
+    "input": 512,
+    "output": 128,
+    "concurrency": 4,
+    "prompts": 16,
+    "seed": 1
+   },
+   "median": {
+    "mean_ttft_ms": 619.0430758215371,
+    "median_ttft_ms": 495.82833296153694,
+    "p90_ttft_ms": 922.149314021226,
+    "p99_ttft_ms": 1228.2944929844232,
+    "mean_tpot_ms": 35.913537506953226,
+    "median_tpot_ms": 29.3472565157801,
+    "mean_itl_ms": 35.966515245476984,
+    "median_itl_ms": 20.822963502723724,
+    "output_throughput": 93.47487669161481,
+    "duration": 21.909630400012247,
+    "accept_length": 2.685752330226365
+   },
+   "min": {
+    "mean_ttft_ms": 618.2050910574617,
+    "median_ttft_ms": 494.9020544299856,
+    "p90_ttft_ms": 920.7035865401849,
+    "p99_ttft_ms": 1228.1245069578288,
+    "mean_tpot_ms": 35.646832736798444,
+    "median_tpot_ms": 29.086501315129755,
+    "mean_itl_ms": 35.699319219326405,
+    "median_itl_ms": 20.799264748347923,
+    "output_throughput": 93.20910043331149,
+    "duration": 21.76965709903743,
+    "accept_length": 2.685752330226365
+   },
+   "max": {
+    "mean_ttft_ms": 619.1234629441169,
+    "median_ttft_ms": 495.88123051216826,
+    "p90_ttft_ms": 923.4755760408007,
+    "p99_ttft_ms": 1229.1511201940011,
+    "mean_tpot_ms": 36.02866446608531,
+    "median_tpot_ms": 29.403487988564326,
+    "mean_itl_ms": 36.08173087470834,
+    "median_itl_ms": 20.96975699532777,
+    "output_throughput": 94.07589612840317,
+    "duration": 21.972103480016813,
+    "accept_length": 2.685752330226365
+   },
+   "repeats": [
+    {
+     "mean_ttft_ms": 619.1234629441169,
+     "median_ttft_ms": 495.88123051216826,
+     "p90_ttft_ms": 923.4755760408007,
+     "p99_ttft_ms": 1228.1245069578288,
+     "mean_tpot_ms": 35.646832736798444,
+     "median_tpot_ms": 29.403487988564326,
+     "mean_itl_ms": 35.699319219326405,
+     "median_itl_ms": 20.799264748347923,
+     "output_throughput": 94.07589612840317,
+     "accept_length": 2.685752330226365,
+     "completed": 16,
+     "duration": 21.76965709903743,
+     "server_prefill_tokens": 8192,
+     "server_cached_tokens": 0
+    },
+    {
+     "mean_ttft_ms": 619.0430758215371,
+     "median_ttft_ms": 495.82833296153694,
+     "p90_ttft_ms": 922.149314021226,
+     "p99_ttft_ms": 1229.1511201940011,
+     "mean_tpot_ms": 36.02866446608531,
+     "median_tpot_ms": 29.3472565157801,
+     "mean_itl_ms": 36.08173087470834,
+     "median_itl_ms": 20.822963502723724,
+     "output_throughput": 93.20910043331149,
+     "accept_length": 2.685752330226365,
+     "completed": 16,
+     "duration": 21.972103480016813,
+     "server_prefill_tokens": 8192,
+     "server_cached_tokens": 0
+    },
+    {
+     "mean_ttft_ms": 618.2050910574617,
+     "median_ttft_ms": 494.9020544299856,
+     "p90_ttft_ms": 920.7035865401849,
+     "p99_ttft_ms": 1228.2944929844232,
+     "mean_tpot_ms": 35.913537506953226,
+     "median_tpot_ms": 29.086501315129755,
+     "mean_itl_ms": 35.966515245476984,
+     "median_itl_ms": 20.96975699532777,
+     "output_throughput": 93.47487669161481,
+     "accept_length": 2.685752330226365,
+     "completed": 16,
+     "duration": 21.909630400012247,
+     "server_prefill_tokens": 8192,
+     "server_cached_tokens": 0
+    }
+   ]
+  }
+ },
+ "prefix_cache": null,
+ "mm": {
+  "image_number_739": {
+   "median_ttft_s": 1.27,
+   "median_total_s": 1.34,
+   "answer": "739"
+  },
+  "video_digits_1234": {
+   "median_ttft_s": 1.25,
+   "median_total_s": 1.45,
+   "answer": "1, 2, 3, 4"
+  },
+  "audio_jfk": {
+   "median_ttft_s": 1.32,
+   "median_total_s": 1.75,
+   "answer": "And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country."
+  }
+ },
+ "natural_c1": {
+  "measured": 32,
+  "failed": 0,
+  "completion_tokens": 8192,
+  "output_tok_s": 39.87064486705773,
+  "ttft_s": {
+   "n": 32,
+   "mean": 1.4423220232129097,
+   "p50": 1.4523824453353882,
+   "p99": 1.4690426087379456,
+   "min": 1.4058170318603516,
+   "max": 1.4694151878356934
+  },
+  "tpot_s": {
+   "n": 32,
+   "mean": 0.019522328207305834,
+   "p50": 0.019168913598154105,
+   "p99": 0.023926598782632865,
+   "min": 0.016464593363743202,
+   "max": 0.02400048854304295
+  }
+ },
+ "host_memory_peak_gib": 681.06,
+ "hbm_min_avail_gib_per_core": 7.016799297183752
+}

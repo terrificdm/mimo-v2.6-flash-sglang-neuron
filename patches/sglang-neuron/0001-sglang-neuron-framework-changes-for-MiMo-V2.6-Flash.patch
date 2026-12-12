@@ -1,0 +1,1858 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Corry K <blueblau@163.com>
+Date: Sat, 12 Dec 2026 12:00:00 +0000
+Subject: [PATCH 1/4] sglang-neuron framework changes for MiMo-V2.6-Flash
+
+Changes to existing sglang-neuron modules (and six new modules) that the
+MiMo-V2 model needs:
+
+- model catalog entry for MiMoV2ForCausalLM (FP8 checkpoint, hybrid SWA
+  memory, EAGLE and DFLASH served by the model's own speculative worker,
+  also under the overlap schedule), an FP8 pass-through quantization
+  config and its registration, the MiMo-V2 environment variables
+- KV pool: K and V pages of different widths (K 192, V 128) and the
+  sliding-window pool's own KV-head count; the KV-copy option is dropped
+  for chain drafts, which never move KV
+- graph runner and async execution: optional graph outputs (device-only
+  outputs handed over without a readback, readback outputs such as prompt
+  logprobs) and the sinks of the numerical-test records
+- device sampler: per-request host fallback for penalties, min_new_tokens,
+  logit_bias and grammars (sglang_neuron/host_fallback.py), and prompt
+  (input-token) logprobs computed by the prefill graph
+  (sglang_neuron/managers/prompt_logprobs.py)
+- platform checks of the serving configuration, DFLASH draft attention
+  backend resolution, ColumnParallelLinear.forward_shard
+- runtime hooks on SGLang (sglang_neuron/sglang_patches/): the MiMo-V2
+  fused-qkv attention-TP check, the MiMo-V2 multimodal input path (video
+  audio-track probe without torchcodec, per-item encoder-cache limit), the
+  overlap schedule for a model's own speculative worker, and the re-prefill
+  of a retracted logprob request without input logprobs
+- plugin docs: runtime design notes and the environment-variable table
+
+The four patches of this directory are applied together, in order; only
+the tree after the last one is the tested state.
+---
+ docs/design/runtime.md                        |   8 +-
+ docs/guides/reference-configuration.md        |  13 +
+ sglang_neuron/env_registry.py                 |  23 ++
+ sglang_neuron/general_plugin.py               |  92 ++++++-
+ sglang_neuron/host_fallback.py                | 240 ++++++++++++++++++
+ sglang_neuron/layers/linear.py                |   5 +
+ sglang_neuron/managers/prompt_logprobs.py     |  93 +++++++
+ sglang_neuron/mem_cache/hybrid_swa.py         |   7 +-
+ sglang_neuron/mem_cache/memory_pool.py        |  86 ++++++-
+ .../model_executor/async_execution.py         | 155 ++++++++++-
+ sglang_neuron/model_executor/graph_runner.py  | 141 +++++++++-
+ sglang_neuron/models/catalog.py               |  14 +
+ sglang_neuron/platform.py                     |  34 ++-
+ sglang_neuron/quant.py                        |  18 +-
+ sglang_neuron/sampling.py                     |  23 +-
+ .../sglang_patches/mimo_v2_fused_qkv_tp.py    |  62 +++++
+ .../sglang_patches/mimo_v2_multimodal.py      | 131 ++++++++++
+ .../sglang_patches/quantization_registry.py   |  12 +-
+ .../sglang_patches/retract_logprob_start.py   |  59 +++++
+ .../sglang_patches/spec_overlap_schedule.py   |  47 ++++
+ 20 files changed, 1213 insertions(+), 50 deletions(-)
+ create mode 100644 sglang_neuron/host_fallback.py
+ create mode 100644 sglang_neuron/managers/prompt_logprobs.py
+ create mode 100644 sglang_neuron/sglang_patches/mimo_v2_fused_qkv_tp.py
+ create mode 100644 sglang_neuron/sglang_patches/mimo_v2_multimodal.py
+ create mode 100644 sglang_neuron/sglang_patches/retract_logprob_start.py
+ create mode 100644 sglang_neuron/sglang_patches/spec_overlap_schedule.py
+
+diff --git a/docs/design/runtime.md b/docs/design/runtime.md
+index e5bc7f3..42774b6 100644
+--- a/docs/design/runtime.md
++++ b/docs/design/runtime.md
+@@ -1536,11 +1536,15 @@ warm-up come after the weights have loaded, and the warm-up compiles every bucke
+     a `temperature` server, a `top_k` above 256 on a `topk_topp` server, and a sampled request's `top_k` below 1 other
+     than -1;
+   - penalties, `min_new_tokens`, `logit_bias`, `json_schema`, `regex`, `ebnf`, `structural_tag` and
+-    `custom_logit_processor`;
++    `custom_logit_processor` (all but the last are served instead on a model that declares the host fallback,
++    MiMo-V2, unless `SGLANG_NEURON_HOST_FALLBACK=0`: `sglang_neuron/host_fallback.py` resamples those requests' rows on
++    the host with SGLang's sampler, the step synchronous);
+   - more top logprobs than `SGLANG_NEURON_MAX_TOP_LOGPROBS` (counted with or without `return_logprob`),
+     `token_ids_logprob` (an empty list included) and `return_sampling_mask`;
+ - with `return_logprob`, a `logprob_start_len` given as a list for a single request, and prompt logprobs (a
+-  `logprob_start_len` other than -1 inside the prompt): the prefill graph returns the last token's logits only;
++  `logprob_start_len` other than -1 inside the prompt): the prefill graph returns the last token's logits only. A
++  model whose prefill graphs return the prompt logprobs on the device (MiMo-V2 under `SGLANG_NEURON_MIMO_PROMPT_LP=<k>`,
++  its launch hooks' `prompt_logprobs_width`) serves them with at most k top logprobs and refuses more;
+ - on the giga-kernel decode, `return_logprob`: its fused tail returns tokens only;
+ - on Qwen3.5, a sampled request (other than temperature 0 or `top_k` 1) and `return_logprob`: its kernels sample
+   greedily and return no logprobs;
+diff --git a/docs/guides/reference-configuration.md b/docs/guides/reference-configuration.md
+index e0bf7dd..acdb7f0 100644
+--- a/docs/guides/reference-configuration.md
++++ b/docs/guides/reference-configuration.md
+@@ -61,6 +61,19 @@ naming the variable.
+ | `SGLANG_NEURON_HOST_TRACE_RANKS` | every rank | A comma list of the TP ranks the host trace records. |
+ | `SGLANG_NEURON_HOST_TRACE_SPANS` | unset | A comma list of dotted function or method names the host trace times as rows of their own, each named by its last two components ([Profiling](profiling.md#the-host-trace)). |
+ | `SGLANG_NEURON_WEIGHT_HASH_DIR` | unset | A directory; after loading, each rank writes the md5 of every parameter and buffer of each of its graphs to `weights_rank<r>_<phase>.txt` there (`weights_rankdp<d>_tp<r>_<phase>.txt` for each replica of a plain `--dp-size` server, `weights_rankpp<s>_tp<r>_<phase>.txt` for each pipeline stage), one sorted line per tensor, to find the tensors that differ between ranks or launches. It copies every weight to the host, which slows the start-up. |
++| `SGLANG_NEURON_MIMO_TAPS` | unset | MiMo-V2: a directory; the numeric graphs return, beside the logits, the router records and the sampled layers' operator tensors, which each rank writes there for the request a `REQUEST` file in it names. It changes the compiled graphs, so a launch with it compiles graphs of its own. |
++| `SGLANG_NEURON_MIMO_WEIGHT_SHA` | unset | MiMo-V2: a directory; after loading, each rank writes the sha256 of every parameter and buffer of each of its graphs to `rank<NN>_<phase>.json` there, to compare with the CPU reference shards. It copies every weight to the host, which slows the start-up. |
++| `SGLANG_NEURON_MIMO_RLG_DIR` | unset | MiMo-V2 (device sampler): a directory; for the request a `REQUEST` file in it names, each rank writes the logits the sampler read on every step (its vocabulary shard of the selected rows, as BF16), the sampler inputs the step was given and what it sampled; a host-sampler step writes rank 0's gathered logits. A test session's switch: it only adds reads and writes, the compiled graphs and the tokens are the same as without it. |
++| `SGLANG_NEURON_MIMO_PROMPT_LP` | `0` | MiMo-V2: the width k of the prompt (input-token) logprobs, from 1 to 256; 0 or unset turns them off. With k the prefill graphs also score every prompt row against the next prompt token on the device (its logprob and rank and the row's top-k logprobs) and return them, so a request may set `logprob_start_len` inside its prompt with `top_logprobs_num` at most k; without it such a request is refused. It changes the compiled prefill graphs, so a launch with it compiles graphs of its own. |
++| `SGLANG_NEURON_MIMO_FORCE_DRAFT` | `0` | Benchmark only, MiMo-V2 under `--speculative-algorithm EAGLE`: `1` teacher-forces each request whose sampling `custom_params` hold `mimo_force_draft` (the token ids of its reference continuation): its first token, its bonus tokens and its drafts are the reference's and every draft is accepted, so its verify rows lie on the reference's positions (the verify graph's numerics test). The server then emits the reference for those requests and logs a warning; other requests are served as usual. |
++| `SGLANG_NEURON_MIMO_HBM_RESERVE_GIB` | unset | Benchmark only, MiMo-V2: every rank holds this many GiB of device memory (0 to 64) from the end of its weight load, before any warm-up, to measure the HBM headroom a later feature would take. The server has that much less HBM; unset or 0 holds nothing. |
++| `SGLANG_NEURON_MIMO_FINAL_HIDDEN` | `0` | MiMo-V2: `1` makes both graphs also return the final-norm hidden states of every row, as a `--speculative-algorithm EAGLE` launch's graphs do, without speculative decoding (a numerics test of that output: the tokens are the same). It changes the compiled graphs, so a launch with it compiles graphs of its own. |
++| `SGLANG_NEURON_MIMO_AUX_LAYERS` | unset | MiMo-V2: a comma-separated list of layers (for example `0,11,23,35,47`) makes both graphs also return the residual stream after each of them, as a `--speculative-algorithm DFLASH` launch's graphs do (the DFlash draft's target layers), without speculative decoding (a numerics test of that output: the tokens are the same). Under DFLASH it must be unset or the draft's own layers. It changes the compiled graphs, so a launch with it compiles graphs of its own. |
++| `SGLANG_NEURON_MIMO_ENC_CACHE_BLOCKS` | context blocks, at most 224 | MiMo-V2 under `--enable-multimodal`: the device encoder cache's blocks of 512 embedding rows (at least 16, one image of the largest vision bucket). Unset, the blocks of the context length up to 224 (114,688 rows). An image, video or audio item with more embedding rows than the cache holds is refused with HTTP 400. It sets the prefill graphs' encoder-cache input, so another value compiles graphs of its own. |
++| `SGLANG_NEURON_MIMO_ENC_DUMP` | unset | MiMo-V2 under `--enable-multimodal`: a directory; after each media item is encoded, rank 0 reads its encoder-cache rows back and writes them, with the encoder's input digest (and the audio codes), to `<dir>/<rid>/<modality><index>.safetensors`. A test session's switch: it adds a read-back, the compiled graphs and the tokens are the same as without it. |
++| `SGLANG_NEURON_MIMO_ENC_INJECT` | unset | MiMo-V2 under `--enable-multimodal` (a test of the audio towers): a directory; an audio item of a request whose `<dir>/<rid>.safetensors` exists takes that file's `embeddings` (rows x 4096) as its encoder-cache rows instead of the device audio towers' output. It adds one compiled write graph. |
++| `SGLANG_NEURON_MIMO_MM_GRAPH` | `0` | MiMo-V2: `1` builds the prefill graphs with the encoder-cache input of a multimodal launch and a zero cache, without the towers (a numerics test of that input: text requests embed their tokens as before). Media requests are still refused; a `--enable-multimodal` launch must leave it unset. It changes the compiled prefill graphs, so a launch with it compiles graphs of its own. |
++| `SGLANG_NEURON_HOST_FALLBACK` | `1` | On a device sampler (`greedy`, `temperature`, `topk_topp`) of a model that declares it (MiMo-V2): `1` serves penalties, `min_new_tokens`, `logit_bias` and grammars (`json_schema`, `regex`, `ebnf`, `structural_tag`, a forced `tool_choice`) by resampling those requests' rows on the host with SGLang's sampler, from the logits the device sampler read (all-gathered over the TP group's CPU group); a step with such rows runs synchronously, the other steps as before. `0` refuses those options at admission. The compiled graphs are the same either way. |
+ | `SGLANG_NEURON_PP_BOUNDARY_DUMP_DIR` | unset | A directory; under `--pp-size` above 1, every rank that sends over the PP seam writes its first `SGLANG_NEURON_PP_BOUNDARY_DUMP_STEPS` (4 when unset) boundary sends there, one `s<pp rank>_r<tp rank>_send<n>.pt` each, to compare a stage's boundary with a reference run's ([Pipeline parallelism](../design/pipeline-parallelism.md#configuration)). A count that is not a non-negative integer is refused. |
+ | `SGLANG_NEURON_PP_BOUNDARY_DUMP_STEPS` | `4` | How many sends each rank writes under `SGLANG_NEURON_PP_BOUNDARY_DUMP_DIR`. |
+ | `SGLANG_NEURON_REQUIRE_NKI_KERNELS` | unset | SGLang Diffusion (FLUX.1-dev): `1` makes an NKI kernel gate that takes its torch fallback raise ([FLUX.1-dev](../model-recipes/flux1-dev.md)). |
+diff --git a/sglang_neuron/env_registry.py b/sglang_neuron/env_registry.py
+index 7e905db..4e62898 100644
+--- a/sglang_neuron/env_registry.py
++++ b/sglang_neuron/env_registry.py
+@@ -108,6 +108,29 @@ KNOBS: dict = {
+     # the SGLang Diffusion platform (sglang_neuron/diffusion/envs.py; docs/model-recipes/flux1-dev.md)
+     "SGLANG_NEURON_REQUIRE_NKI_KERNELS": DEBUG,
+     "SGLANG_NEURON_DISABLE_NKI_KERNELS": DEBUG,
++    # MiMo-V2 (models/mimo_v2): the numeric graphs' tap directory and the per-rank sha256 of the loaded weights
++    "SGLANG_NEURON_MIMO_TAPS": DEBUG,
++    "SGLANG_NEURON_MIMO_WEIGHT_SHA": DEBUG,
++    # MiMo-V2's row-logits sink (models/mimo_v2/rlg_sink.py): a test session's record of the device sampler's logits
++    "SGLANG_NEURON_MIMO_RLG_DIR": DEBUG,
++    # MiMo-V2's prompt logprobs on the prefill graph (models/mimo_v2/launch.prompt_lp_width): the top-k width, 0 off
++    "SGLANG_NEURON_MIMO_PROMPT_LP": CONFIG,
++    # MiMo-V2 EAGLE test switches (models/mimo_v2/spec_worker.py, sglang_model.reserve_hbm; D-P3-PLAN-37): teacher-forced
++    # drafts for requests that carry a reference continuation, and device memory held from the weight load
++    "SGLANG_NEURON_MIMO_FORCE_DRAFT": BENCHMARK,
++    "SGLANG_NEURON_MIMO_HBM_RESERVE_GIB": BENCHMARK,
++    # MiMo-V2's graphs return the final-norm hidden states without speculative decoding (sglang_model.final_hidden_switch)
++    "SGLANG_NEURON_MIMO_FINAL_HIDDEN": CONFIG,
++    # MiMo-V2's graphs return the residual stream after the listed layers without DFLASH (sglang_model.aux_layers_switch)
++    "SGLANG_NEURON_MIMO_AUX_LAYERS": CONFIG,
++    # MiMo-V2's media (models/mimo_v2/encoder_cache.py): the encoder cache's blocks, the encoder dump and the ASR judge's
++    # embedding injection; the prefill graph's encoder-cache input without the towers (sglang_model.mm_graph_switch)
++    "SGLANG_NEURON_MIMO_ENC_CACHE_BLOCKS": CONFIG,
++    "SGLANG_NEURON_MIMO_ENC_DUMP": DEBUG,
++    "SGLANG_NEURON_MIMO_ENC_INJECT": DEBUG,
++    "SGLANG_NEURON_MIMO_MM_GRAPH": CONFIG,
++    # the device sampler's host fallback (host_fallback.py): 0 off, unset or 1 on for a model that declares it
++    "SGLANG_NEURON_HOST_FALLBACK": CONFIG,
+     # the diffusion platform's Wan2.2 pipelines (diffusion/envs.py, autoencoder_kl_wan.py)
+     "SGLANG_NEURON_WAN_VAE_PATCH_PARALLEL_SIZE": CONFIG,
+     "SGLANG_NEURON_VAE_MAX_DEVICE_GATHER_BYTES": CONFIG,
+diff --git a/sglang_neuron/general_plugin.py b/sglang_neuron/general_plugin.py
+index c6defe6..2eb7566 100644
+--- a/sglang_neuron/general_plugin.py
++++ b/sglang_neuron/general_plugin.py
+@@ -159,10 +159,12 @@ def _validate_request(original_fn, self, obj, input_ids, *args, **kwargs):
+         # whether these arguments and the served model could run the host sampler, so a refusal can suggest it
+         host_serves = self.__dict__["_neuron_host_serves"] = not platform.host_sampler_unserved(
+             server_args, spec=catalog.served_spec())
++    from sglang_neuron import host_fallback
++
+     sampling.validate_device_sampling_request(obj, sampling.sampler_mode(),
+                                               preferred=getattr(self, "preferred_sampling_params", None),
+                                               deterministic=bool(server_args.enable_deterministic_inference),
+-                                              host_serves=host_serves)
++                                              host_serves=host_serves, host_fallback=host_fallback.serves())
+     from sglang_neuron.speculative import neuron_mtp
+ 
+     neuron_mtp.validate_request(obj, getattr(self, "preferred_sampling_params", None), server_args)
+@@ -178,8 +180,17 @@ def _validate_request(original_fn, self, obj, input_ids, *args, **kwargs):
+         if isinstance(start, list):
+             raise ValueError("logprob_start_len must be a single integer for a single request")
+         if start is not None and start != -1 and start < len(input_ids or ()):
+-            raise ValueError("prompt (input-token) logprobs are not supported on Neuron: the prefill graph returns "
+-                             "last-token logits only; use the default logprob_start_len=-1")
++            # a served model whose prefill graphs return the prompt logprobs (its launch hooks' prompt_logprobs_width)
++            # serves them up to that top-k width; otherwise the prefill graph returns last-token logits only
++            width = _prompt_logprobs_width()
++            if not width:
++                raise ValueError("prompt (input-token) logprobs are not supported on Neuron: the prefill graph returns "
++                                 "last-token logits only; use the default logprob_start_len=-1")
++            requested = int(getattr(obj, "top_logprobs_num", 0) or 0)
++            if requested > width:
++                raise ValueError(f"prompt (input-token) logprobs are served with at most {width} top logprobs on this "
++                                 f"Neuron server (top_logprobs_num={requested}; the prefill graph's width is "
++                                 "SGLANG_NEURON_MIMO_PROMPT_LP)")
+     return ret
+ 
+ 
+@@ -282,7 +293,20 @@ def _register_launch_hooks() -> None:
+     from sglang_neuron.sglang_patches import dspark_server_args
+ 
+     dspark_server_args.register(HookRegistry, HookType.REPLACE)
++    # ... and keeps the overlap schedule for an EAGLE-family algorithm the model's own worker serves under it
++    from sglang_neuron.sglang_patches import spec_overlap_schedule
++
++    spec_overlap_schedule.register(HookRegistry, HookType.AROUND)
+     gpt_oss_backend_check.register(HookRegistry, HookType.AROUND)
++    # MiMo-V2's fused-qkv attention-TP check (SGLang's loader takes whole TP4 shards; the Neuron mapping de-interleaves)
++    from sglang_neuron.sglang_patches import mimo_v2_fused_qkv_tp
++
++    mimo_v2_fused_qkv_tp.register(HookRegistry, HookType.AROUND)
++    # MiMo-V2's media: the video audio-track probe without torchcodec, and the encoder cache's per-item limit (HTTP 400)
++    # once the processor has run (models/mimo_v2/encoder_cache.py)
++    from sglang_neuron.sglang_patches import mimo_v2_multimodal
++
++    mimo_v2_multimodal.register(HookRegistry, HookType.AROUND)
+     # a prefill without a decode peer (bring-up, timing): argument resolution and the tokenizer manager
+     pd_fake_prefill.register(HookRegistry, HookType.AROUND)
+     neuron_system_profile.register_tokenizer(HookRegistry, HookType.AROUND)
+@@ -428,6 +452,10 @@ def _register() -> None:
+         from sglang_neuron.sglang_patches import finish_swa_frontier
+ 
+         finish_swa_frontier.register(HookRegistry, HookType.REPLACE)
++    # a retracted logprob request re-prefills without input logprobs, which the prefill graphs do not return
++    from sglang_neuron.sglang_patches import retract_logprob_start
++
++    retract_logprob_start.register(HookRegistry, HookType.AROUND)
+     HookRegistry.register("sglang.srt.managers.scheduler.Scheduler.flush_cache", _flush_cache_drained,
+                           HookType.AROUND)
+     from sglang_neuron.managers.logprob_errors import finish_prefill_aborts
+@@ -824,15 +852,49 @@ def _sample_on_device(original_fn, self, logits_output, forward_batch, *args, **
+     sampler's full logits (SGLANG_NEURON_SAMPLER=host).
+ 
+     logits_output.neuron_sample holds the tokens, logprobs and top logprobs. For an async sample still in flight
+-    (neuron_pending_sample) the hook returns only its tokens and records the requested top-logprob counts on it."""
++    (neuron_pending_sample) the hook returns only its tokens and records the requested top-logprob counts on it. A
++    prefill with input logprobs gets them from its prefill graph's prompt logprobs (managers/prompt_logprobs.fill, on
++    either sampler; for an async sample its rows are recorded and take_pending_sample fills them). A step with rows the
++    device sampler does not serve (host_fallback.fallback_rows) is read now and those rows resampled on the host
++    (host_fallback.replace): its result is a host result."""
+     import torch
+ 
++    from sglang_neuron.managers import prompt_logprobs
++
+     ns = getattr(logits_output, "neuron_sample", None)
++    # a prefill with input logprobs: the rows the prefill graph's prompt logprobs fill (D-P3-API-01 (5)); a forward
++    # without them, or a server whose prefill returns none (admission refuses such a request), fills nothing
++    width = _prompt_logprobs_width()
++    rows = prompt_logprobs.rows_of(forward_batch) if width else None
+     if ns is None:
++        if rows is not None:
++            _fill_prompt_logprobs(logits_output, rows, width)
+         return original_fn(self, logits_output, forward_batch, *args, **kwargs)
+     pending = getattr(logits_output, "neuron_pending_sample", None)
++    from sglang_neuron import host_fallback
++
++    # the rows the device sampler does not serve (grammars, penalties, logit bias): resampled on the host, the step
++    # synchronous (host_fallback.py, scheme B1); a step without them is unchanged
++    fallback = host_fallback.fallback_rows(forward_batch.sampling_info) if host_fallback.serves() else []
++    if fallback:
++        holder = pending.device_outputs if pending is not None else getattr(logits_output, "neuron_device_outputs",
++                                                                            None)
++        # this rank's shard of the rows' logits, read before the step's read releases its device outputs
++        shard = host_fallback.read_fallback_rows(holder, fallback)
++        if pending is not None:
++            pending.top_logprobs_nums = tuple(int(k or 0) for k in (forward_batch.top_logprobs_nums or ()))
++            sample = pending.materialize(return_logprob=forward_batch.return_logprob)
++            logits_output.neuron_pending_sample = None
++            if "prompt_logprobs" in sample:
++                logits_output.neuron_extra = {"prompt_logprobs": sample["prompt_logprobs"]}
++            ns = {key: sample[key] for key in ("tokens", "logprobs", "top_vals", "top_ids") if key in sample}
++            pending = None
++        ns = host_fallback.replace(self, forward_batch, fallback, ns, shard, int(self.model_config.vocab_size))
++        logits_output.neuron_sample = ns
+     if pending is not None:
+         pending.top_logprobs_nums = tuple(int(k or 0) for k in (forward_batch.top_logprobs_nums or ()))
++        if rows is not None:
++            pending.prompt_logprob_rows = (rows, width)
+         return ns["tokens"]
+     next_token_ids = ns["tokens"].to(torch.int64)
+     if forward_batch.return_logprob:
+@@ -843,9 +905,31 @@ def _sample_on_device(original_fn, self, logits_output, forward_batch, *args, **
+             ks = [int(k or 0) for k in nums]
+             logits_output.next_token_top_logprobs_val = [ns["top_vals"][i, :k] for i, k in enumerate(ks)]
+             logits_output.next_token_top_logprobs_idx = [ns["top_ids"][i, :k] for i, k in enumerate(ks)]
++        if rows is not None:
++            _fill_prompt_logprobs(logits_output, rows, width)
+     return next_token_ids
+ 
+ 
++def _fill_prompt_logprobs(logits_output, rows, width: int) -> None:
++    """A synchronous prefill's input logprobs from the prompt logprobs it read back (``neuron_extra``)."""
++    from sglang_neuron.managers import prompt_logprobs
++
++    packed = (getattr(logits_output, "neuron_extra", None) or {}).get("prompt_logprobs")
++    if packed is None:
++        raise RuntimeError("a prefill with input logprobs returned no prompt_logprobs (the prefill graph returns them "
++                           "only with prompt logprobs on)")
++    prompt_logprobs.fill(logits_output, packed, rows, width)
++
++
++def _prompt_logprobs_width() -> int:
++    """The served model's prompt-logprobs width (its launch hooks' prompt_logprobs_width; 0 for a model without)."""
++    from sglang_neuron.models import catalog
++
++    hooks = catalog.served_launch_hooks()
++    width = getattr(hooks, "prompt_logprobs_width", None) if hooks is not None else None
++    return int(width() or 0) if width is not None else 0
++
++
+ def _sampling_info_with_seeds(original_fn, cls, batch, vocab_size, *args, **kwargs):
+     """Fill SamplingBatchInfo.sampling_seed with each row's request seed. SGLang builds it only under
+     --enable-deterministic-inference, but every non-greedy device sampler keys its draws on it."""
+diff --git a/sglang_neuron/host_fallback.py b/sglang_neuron/host_fallback.py
+new file mode 100644
+index 0000000..787bb5e
+--- /dev/null
++++ b/sglang_neuron/host_fallback.py
+@@ -0,0 +1,240 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Per-request host fallback of the device sampler (G3-api#5 method B, scheme B1; P3-T27, D-P3-PLAN-34 / 43).
++
++A device-sampler server samples every row in the graph (sampling.py). The options no device sampler applies --
++penalties (frequency / presence / repetition), ``min_new_tokens``, ``logit_bias`` and the grammars of structured output
++(``json_schema``, ``regex``, ``ebnf``, ``structural_tag``, the tool-call parser's for a forced ``tool_choice``) -- are
++served by resampling those rows on the host with SGLang's own sampler, on the same logits the device sampler read:
++
++* admission (sampling.validate_device_sampling_request): with the fallback served (``serves``), such a request is
++  admitted instead of refused;
++* a step with fallback rows (``fallback_rows``: the rows whose sampling info carries a grammar, a logit bias, or a
++  penalty that changes the logits) runs synchronously (scheme B1, "整步同步"): before the step's result is read, each
++  rank reads its vocabulary shard of those rows' ``row_logits_s`` (the device sampler's own input, DeviceOutputs
++  read_rows), the TP group's CPU (gloo) group all-gathers the shards into the full logits, and SGLang's
++  ModelRunner._preprocess_logits + Sampler (grammar mask, penalties, logit bias, temperature / top-k / top-p / min-p,
++  logprobs) sample them, under a torch generator seeded from the rows' sampling seeds and positions, the same on every
++  rank; rank 0's tokens are broadcast and every rank checks it drew the same (a difference raises). The rows' tokens,
++  logprobs and top logprobs replace the device's; the other rows keep theirs. The step's result is then a host result
++  (no pending sample), so the token relay takes every row's next input id on the host (FutureMap.stash of a host
++  tensor: TokenRelay.mark_host, the next decode's token_control), and the overlap schedule waits for this step;
++* a row whose logits are gone (the step released its device outputs: a cancelled or refused step) is not replaced and
++  the step's device result stands; the request ends through SGLang's abort path.
++
++Steps without fallback rows are unchanged (one check of the sampling info). The compiled graphs, the config names and
++the NEFFs are the same with or without the fallback (it reads the existing row_logits_s output).
++
++SGLANG_NEURON_HOST_FALLBACK: unset or 1 serves the fallback on a model whose launch rules declare it
++(``HOST_FALLBACK = True``, models/mimo_v2/launch.py) on a device sampler; 0 turns it off (the options are refused at
++admission, as before). Under SGLANG_NEURON_MIMO_RLG_DIR each fallback step's gathered logits are recorded beside the
++row-logits sink's steps (rank 0, ``fb<NNNNNN>.safetensors``), the logits the host sampler read, for method B's
++penalties check."""
++
++from __future__ import annotations
++
++import logging
++import os
++from typing import List, Optional
++
++import torch
++
++logger = logging.getLogger(__name__)
++
++ENV = "SGLANG_NEURON_HOST_FALLBACK"
++
++
++def enabled(environ=os.environ) -> bool:
++    """SGLANG_NEURON_HOST_FALLBACK: unset or "1" on, "0" off; any other value raises ValueError naming it."""
++    raw = str(environ.get(ENV, "") or "").strip()
++    if raw not in ("", "0", "1"):
++        raise ValueError(f"{ENV}={raw!r}: set 1 (serve penalties, logit bias, min_new_tokens and grammars by "
++                         "resampling their rows on the host) or 0 (refuse them), or leave it unset (1)")
++    return raw != "0"
++
++
++def serves(spec=None) -> bool:
++    """Whether this server resamples fallback rows on the host: a device sampler, the served model (``spec``, a
++    catalog.ModelSpec, else the model this process serves) declares it in its launch rules, and
++    SGLANG_NEURON_HOST_FALLBACK is not 0."""
++    from sglang_neuron import sampling
++    from sglang_neuron.models import catalog
++
++    if sampling.sampler_mode() == sampling.HOST_SAMPLER or not enabled():
++        return False
++    hooks = catalog.launch_hooks(spec) if spec is not None else catalog.served_launch_hooks()
++    return bool(getattr(hooks, "HOST_FALLBACK", False)) if hooks is not None else False
++
++
++# per-row penalizer values and their neutral value (sglang.srt.sampling.penaltylib)
++_PENALTY_ROWS = (("frequency_penalties", 0.0), ("presence_penalties", 0.0), ("repetition_penalties", 1.0),
++                 ("min_new_tokens", 0))
++
++
++def fallback_rows(sampling_info) -> List[int]:
++    """The rows of a step whose sampling the device does not apply: a grammar, a nonzero logit bias, or a penalty that
++    changes the row's logits (the accumulated penalties of the overlap schedule's copy, SamplingBatchInfo.
++    copy_for_forward, or the penalizers' per-row values without overlap). Empty for a step without any."""
++    if sampling_info is None:
++        return []
++    n = len(sampling_info.temperatures)
++    rows = set()
++    grammars = getattr(sampling_info, "grammars", None)
++    if grammars:
++        rows.update(i for i, g in enumerate(grammars) if g is not None)
++    for name, neutral in (("logit_bias", 0.0), ("acc_additive_penalties", 0.0), ("acc_scaling_penalties", 1.0)):
++        t = getattr(sampling_info, name, None)
++        if t is not None:
++            rows.update(torch.nonzero((t.reshape(n, -1) != neutral).any(dim=1)).reshape(-1).tolist())
++    orch = getattr(sampling_info, "penalizer_orchestrator", None)
++    if orch is not None and getattr(orch, "is_required", False):
++        for penalizer in orch.penalizers.values():
++            if not penalizer.is_prepared():
++                continue
++            known = [(a, v) for a, v in _PENALTY_ROWS if getattr(penalizer, a, None) is not None]
++            if not known:
++                rows.update(range(n))  # a penalizer whose rows this does not know: every row on the host
++            for attr, neutral in known:
++                t = getattr(penalizer, attr)
++                rows.update(torch.nonzero((t.reshape(n, -1) != neutral).any(dim=1)).reshape(-1).tolist())
++    return sorted(int(r) for r in rows if 0 <= int(r) < n)
++
++
++def _tp_group():
++    from sglang.srt.distributed.parallel_state import get_attn_tp_group
++
++    return get_attn_tp_group()
++
++
++def gather_rows(shard: torch.Tensor, vocab_size: int, group=None) -> torch.Tensor:
++    """The full logits [rows, vocab_size] FP32 from every rank's vocabulary shard [rows, V / tp] of the same rows,
++    all-gathered over the TP group's CPU (gloo) group in rank order."""
++    group = group or _tp_group()
++    shard = shard.to(torch.float32).contiguous()
++    world = int(group.world_size)
++    if world == 1:
++        return shard[:, :vocab_size]
++    parts = [torch.empty_like(shard) for _ in range(world)]
++    torch.distributed.all_gather(parts, shard, group=group.cpu_group)
++    return torch.cat(parts, dim=1)[:, :vocab_size]
++
++
++def check_same_on_every_rank(tokens: torch.Tensor, group=None) -> None:
++    """Broadcast rank 0's resampled tokens; a rank that drew others raises (a TP-rank divergence, never served)."""
++    group = group or _tp_group()
++    if int(group.world_size) == 1:
++        return
++    ref = tokens.to(torch.int64).clone()
++    torch.distributed.broadcast(ref, src=group.ranks[0], group=group.cpu_group)
++    if not torch.equal(ref, tokens.to(torch.int64)):
++        raise RuntimeError(f"the host fallback drew {tokens.tolist()} on TP rank {group.rank_in_group} and "
++                           f"{ref.tolist()} on rank 0: the ranks' samplers diverged")
++
++
++def _seed(sampling_info, positions: torch.Tensor, rows) -> int:
++    """One generator seed for the step's host draw, the same on every rank: the rows' sampling seeds and positions."""
++    import hashlib
++
++    seeds = getattr(sampling_info, "sampling_seed", None)
++    s = [] if seeds is None else seeds.reshape(-1).to("cpu").tolist()
++    p = positions.reshape(-1).to("cpu").tolist()
++    key = ",".join(f"{s[r] if r < len(s) else 0}:{p[r] if r < len(p) else 0}" for r in rows)
++    return int.from_bytes(hashlib.blake2b(key.encode(), digest_size=8).digest(), "little") & ((1 << 63) - 1)
++
++
++def _positions(forward_batch):
++    return (forward_batch.positions if forward_batch.forward_mode.is_decode() else forward_batch.seq_lens - 1)
++
++
++def host_sample(model_runner, forward_batch, rows, logits_rows: torch.Tensor, n: int):
++    """SGLang's own sampling (ModelRunner._preprocess_logits and its Sampler, the host sampler's path) of a step whose
++    ``rows`` hold ``logits_rows`` and the other rows zeros (their draws are discarded). Returns the
++    LogitsProcessorOutput the sampler filled and its tokens (int64 [n])."""
++    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
++
++    vocab = logits_rows.shape[1]
++    logits = torch.zeros((n, vocab), dtype=torch.float32)
++    logits[torch.tensor(rows, dtype=torch.int64)] = logits_rows.to(torch.float32)
++    out = LogitsProcessorOutput(next_token_logits=logits, hidden_states=None)
++    info = forward_batch.sampling_info
++    positions = _positions(forward_batch)
++    # The device sampler gives every row a sampling seed (sampling_info.sampling_seed), which would send SGLang's
++    # sampler to its seeded path (multinomial_with_seed -> murmur_hash32, an sgl_kernel CUDA op, absent on Neuron).
++    # The host draw is seeded by the torch generator below instead (the rows' seeds and positions, the same on every
++    # rank), so the sampler runs with sampling_seed None (torch.multinomial), as the host sampler does.
++    seeds = getattr(info, "sampling_seed", None)
++    with torch.random.fork_rng(devices=[]):
++        torch.manual_seed(_seed(info, positions, rows))
++        info.sampling_seed = None
++        try:
++            model_runner._preprocess_logits(out, info)
++            tokens = model_runner.sampler(out, info, forward_batch.return_logprob, forward_batch.top_logprobs_nums,
++                                          forward_batch.token_ids_logprobs, positions)
++        finally:
++            info.sampling_seed = seeds
++    return out, tokens.to("cpu", torch.int64).reshape(-1)
++
++
++def _record(rows, positions, logits_rows, tokens, device_tokens) -> None:
++    """The row-logits sink's record of a fallback step (rank 0): the gathered logits the host sampler read."""
++    from sglang_neuron.model_executor import async_execution
++    from sglang_neuron.models.mimo_v2 import rlg_sink
++
++    sink = async_execution.device_output_sink()
++    if not isinstance(sink, rlg_sink.RowLogitsSink):
++        return
++    req = sink.request()
++    if req is None or int(_tp_group().rank_in_group) != 0:
++        return
++    from safetensors.torch import save_file
++
++    tag = str(req.get("tag") or "untagged")
++    d = os.path.join(sink.root, tag, "rank00")
++    os.makedirs(d, exist_ok=True)
++    step = len([f for f in os.listdir(d) if f.startswith("fb") and f.endswith(".safetensors")])
++    path = os.path.join(d, f"fb{step:06d}.safetensors")
++    idx = torch.tensor(rows, dtype=torch.int64)
++    tmp = f"{path}.tmp.{os.getpid()}"
++    save_file({"logits": logits_rows.contiguous(), "rows": idx, "positions": positions.reshape(-1).to("cpu")[idx]
++               .to(torch.int64).contiguous(), "host_token_ids": tokens[idx].contiguous(),
++               "device_token_ids": device_tokens.to(torch.int64)[idx].contiguous()}, tmp)
++    os.replace(tmp, path)
++
++
++def read_fallback_rows(device_outputs, rows) -> Optional[torch.Tensor]:
++    """This rank's shard of the rows' row_logits_s (None when the step has no device outputs or released them)."""
++    return device_outputs.read_rows("row_logits_s", rows) if device_outputs is not None else None
++
++
++def replace(model_runner, forward_batch, rows, sample: dict, shard, vocab_size: int) -> dict:
++    """Scheme B1 for one step (module docstring): ``sample`` is the step's host result (tokens, logprobs, top_vals,
++    top_ids as read) and ``shard`` this rank's row_logits_s rows (read_fallback_rows, read before the step released its
++    device outputs). Returns the host result with ``rows`` replaced (``host_fallback_rows`` names them); with
++    ``shard`` None (the logits are gone) the device result stands."""
++    n = int(sample["tokens"].shape[0])
++    if shard is None:
++        logger.info("[neuron] host fallback: the step's logits are gone (released); rows %s keep the device result",
++                    rows)
++        return sample
++    full = gather_rows(shard, vocab_size)
++    out, host_tokens = host_sample(model_runner, forward_batch, rows, full, n)
++    check_same_on_every_rank(host_tokens[torch.tensor(rows, dtype=torch.int64)])
++    _record(rows, _positions(forward_batch), full, host_tokens, sample["tokens"])
++    merged = dict(sample)
++    tokens = sample["tokens"].to(torch.int64).clone()
++    idx = torch.tensor(rows, dtype=torch.int64)
++    tokens[idx] = host_tokens[idx]
++    merged["tokens"] = tokens
++    if forward_batch.return_logprob and out.next_token_logprobs is not None and "logprobs" in sample:
++        lps = sample["logprobs"].to(torch.float32).clone()
++        lps[idx] = out.next_token_logprobs.to("cpu", torch.float32).reshape(-1)[idx]
++        merged["logprobs"] = lps
++        if out.next_token_top_logprobs_val is not None and "top_vals" in sample:
++            tv, ti = sample["top_vals"].clone(), sample["top_ids"].clone()
++            for r in rows:
++                v = torch.as_tensor(out.next_token_top_logprobs_val[r], dtype=tv.dtype)
++                i = torch.as_tensor(out.next_token_top_logprobs_idx[r], dtype=ti.dtype)
++                k = min(int(v.numel()), tv.shape[1])
++                tv[r, :k], ti[r, :k] = v[:k], i[:k]
++            merged["top_vals"], merged["top_ids"] = tv, ti
++    merged["host_fallback_rows"] = list(rows)
++    return merged
+diff --git a/sglang_neuron/layers/linear.py b/sglang_neuron/layers/linear.py
+index 5022ae8..e85412f 100644
+--- a/sglang_neuron/layers/linear.py
++++ b/sglang_neuron/layers/linear.py
+@@ -36,6 +36,11 @@ class ColumnParallelLinear(nn.Module):
+             return out
+         return all_gather_tensor(out, gather_dim=1, group=self.tp_group)
+ 
++    def forward_shard(self, x: torch.Tensor) -> torch.Tensor:
++        """This rank's output columns, without the all-gather whatever ``gather_output`` is: the forward of
++        ``gather_output=False``."""
++        return _linear(x, self.weight, self.bias, self.weight_layout)
++
+ 
+ class RowParallelLinear(nn.Module):
+     """A linear layer whose input features are sharded over ``tp_group``: each rank holds ``in_features / tp``
+diff --git a/sglang_neuron/managers/prompt_logprobs.py b/sglang_neuron/managers/prompt_logprobs.py
+new file mode 100644
+index 0000000..20ada79
+--- /dev/null
++++ b/sglang_neuron/managers/prompt_logprobs.py
+@@ -0,0 +1,93 @@
++# SPDX-License-Identifier: Apache-2.0
++"""The host side of a model's prompt (input-token) logprobs computed on the device (P3-T23, D-P3-API-01).
++
++A prefill graph with prompt logprobs (MiMo-V2's ``prompt_lp`` switch, ops/mimo_v2/prompt_logprobs.pack) takes
++``next_ids`` [T] int32, the next prompt token of every row, and returns ``prompt_logprobs`` [T, 2k + 2] FP32 per row:
++the next token's logprob, its rank, the top-k logprobs and their ids. A Neuron prefill runs one request per forward.
++
++``next_ids``: the rows GPU SGLang computes input logprobs for, rows [extend_logprob_start_len, extend_len) of the
++chunk, get the token ids SGLang itself picked for them (``ForwardBatch.extend_input_logprob_token_ids``:
++``origin_input_ids[position + 1]``, the next chunk's first token at a chunk's end, and 0 past the prompt's end, a row
++SGLang drops); every other row is -1 (no next token: the pack returns NaN there).
++
++``fill``: SGLang 43881a7's LogitsProcessor output for such a forward (``_get_pruned_states`` and
++``InputLogprobProcessor`` at batch size 1): when the chunk has input-logprob rows, ``input_token_logprobs`` is the
++logprob column of those rows (FP32 [n - start]) and, for a request with ``top_logprobs_num`` t > 0,
++``input_top_logprobs_val`` / ``input_top_logprobs_idx`` are one list per sequence holding one list of t values / ids per
++row; without input-logprob rows nothing is set, as on GPU. SGLang's scheduler then accumulates the chunks
++(``SchedulerLogprobResultProcessor.add_input_logprob_return_values``)."""
++
++from __future__ import annotations
++
++from typing import NamedTuple, Optional
++
++import torch
++
++
++class PromptLogprobRows(NamedTuple):
++    """A prefill forward's input-logprob rows: rows [start, extend_len) of the chunk, top-k width ``top`` (0: none)."""
++
++    extend_len: int
++    start: int
++    top: int
++
++
++def rows_of(forward_batch) -> Optional[PromptLogprobRows]:
++    """The input-logprob rows of a one-request prefill forward, or None when it computes no input logprobs (no
++    return_logprob, or its logprob start at or past the chunk's end)."""
++    if not getattr(forward_batch, "return_logprob", False):
++        return None
++    mode = getattr(forward_batch, "forward_mode", None)
++    if mode is not None and not (mode.is_extend() and not mode.is_target_verify()):
++        return None
++    lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
++    starts = getattr(forward_batch, "extend_logprob_start_lens_cpu", None)
++    if not lens or not starts:
++        return None
++    if len(lens) != 1:
++        raise RuntimeError(f"a Neuron prefill forward runs one request, this one {len(lens)}")
++    extend_len, start = int(lens[0]), int(starts[0])
++    if extend_len - start <= 0:
++        return None
++    nums = getattr(forward_batch, "top_logprobs_nums", None) or [0]
++    return PromptLogprobRows(extend_len, start, int(nums[0] or 0))
++
++
++def next_ids(forward_batch, num_tokens: int) -> Optional[torch.Tensor]:
++    """``next_ids`` [num_tokens] int32 of a prefill forward (module docstring), or None when it computes no input
++    logprobs (the graph then takes -1 everywhere)."""
++    rows = rows_of(forward_batch)
++    if rows is None:
++        return None
++    if rows.extend_len != num_tokens:
++        raise RuntimeError(f"the prefill forward holds {num_tokens} tokens, its logprob metadata {rows.extend_len}")
++    ids = getattr(forward_batch, "extend_input_logprob_token_ids_gpu", None)
++    if ids is None:
++        raise RuntimeError("a prefill with input logprobs carries no extend_input_logprob_token_ids")
++    ids = ids.to("cpu").reshape(-1).to(torch.int32)
++    if ids.numel() != rows.extend_len - rows.start:
++        raise RuntimeError(f"{ids.numel()} input-logprob token ids for rows [{rows.start}, {rows.extend_len})")
++    out = torch.full((num_tokens,), -1, dtype=torch.int32)
++    out[rows.start:] = ids
++    return out
++
++
++def fill(logits_output, packed: torch.Tensor, rows: PromptLogprobRows, width: int) -> None:
++    """Set the input-logprob fields of ``logits_output`` (SGLang's LogitsProcessorOutput) from the forward's packed
++    prompt logprobs (host [T, 2 * width + 2] FP32, T >= rows.extend_len)."""
++    if rows.top > width:
++        raise RuntimeError(f"top_logprobs_num {rows.top} exceeds the prompt logprobs' width {width} (admission refuses "
++                           "it)")
++    if packed.dim() != 2 or packed.shape[1] != 2 * width + 2 or packed.shape[0] < rows.extend_len:
++        raise RuntimeError(f"prompt logprobs of shape {tuple(packed.shape)} for {rows.extend_len} rows of width "
++                           f"{width}")
++    part = packed[rows.start:rows.extend_len].to(torch.float32)
++    logits_output.input_token_logprobs = part[:, 0].contiguous()
++    if rows.top > 0:
++        vals = part[:, 2:2 + rows.top].tolist()
++        ids = part[:, 2 + width:2 + width + rows.top].round().to(torch.int64).tolist()
++        logits_output.input_top_logprobs_val = [vals]
++        logits_output.input_top_logprobs_idx = [ids]
++    else:
++        logits_output.input_top_logprobs_val = None
++        logits_output.input_top_logprobs_idx = None
+diff --git a/sglang_neuron/mem_cache/hybrid_swa.py b/sglang_neuron/mem_cache/hybrid_swa.py
+index af28895..c877da1 100644
+--- a/sglang_neuron/mem_cache/hybrid_swa.py
++++ b/sglang_neuron/mem_cache/hybrid_swa.py
+@@ -212,9 +212,12 @@ def prefill_chunks_in_flight(pp_size: int, overlap_off: bool) -> int:
+ 
+ def window_cell_share(pool) -> float:
+     """A window-pool token's KV bytes over a full-pool token's in ``pool`` (SWAKVPool): what a window token costs the
+-    full pool when SGLang splits the KV budget by --swa-full-tokens-ratio."""
++    full pool when SGLang splits the KV budget by --swa-full-tokens-ratio. The two pools may hold different KV-head
++    counts and V widths (MiMo-V2's sliding layers: 8 KV heads beside 4)."""
+     def cell(kv):
+-        return int(kv.layer_num) * int(kv.head_num) * int(kv.head_dim) * kv.store_dtype.itemsize
++        # K and V of their own widths (a pool that declares no V width has V as wide as K)
++        width = int(kv.head_dim) + int(getattr(kv, "v_head_dim", kv.head_dim))
++        return int(kv.layer_num) * int(kv.head_num) * width * kv.store_dtype.itemsize
+ 
+     return cell(pool.swa_kv_pool) / cell(pool.full_kv_pool)
+ 
+diff --git a/sglang_neuron/mem_cache/memory_pool.py b/sglang_neuron/mem_cache/memory_pool.py
+index d25ef15..08da241 100644
+--- a/sglang_neuron/mem_cache/memory_pool.py
++++ b/sglang_neuron/mem_cache/memory_pool.py
+@@ -28,6 +28,13 @@ rank r holds the page's tokens [r x P / C, (r + 1) x P / C). The pool publishes
+ A model that declares paired layers (``model_executor.kv_layout``, the GPT-OSS giga-kernel decode) gets layers 2j and
+ 2j + 1 as the two halves of one K tensor and one V tensor of twice the blocks (``layer_pairs``); each layer's buffer is
+ the view of its half, so every per-layer path above, the PD registration among them, is unchanged.
++
++A model whose graphs read K and V pages of different widths declares the two (``declare_kv_head_dims``; MiMo-V2: K
++192, V 128) while it is built, before SGLang builds the pool. The pool then takes the V width and, on a hybrid SWA
++pool's window side, the sliding layers' own KV-head count and dims that SGLang passes (``v_head_dim``,
++``swa_head_num``, ``swa_head_dim``, ``swa_v_head_dim``, as upstream's MHA pool reads them), and holds per layer K
++``[blocks, kv_heads, block, k_head_dim]`` and V ``[blocks, kv_heads, block, v_head_dim]``. Every other model keeps one
++head dim on every layer, and those arguments are refused (``_refuse_other_head_dims``).
+ """
+ 
+ from __future__ import annotations
+@@ -41,6 +48,39 @@ from sglang.srt.mem_cache.memory_pool import GB, KVCache, MHATokenToKVPool, MLAT
+ 
+ logger = logging.getLogger(__name__)
+ 
++# The (K, V) head dims the served model's graphs read when they differ, declared by its host while it is built (SGLang
++# builds the pool after the model); None: K and V pages of one head dim on every layer. One model per process.
++_KV_HEAD_DIMS: Optional[Tuple[int, int]] = None
++
++
++def declare_kv_head_dims(k_head_dim: int, v_head_dim: int) -> None:
++    """Declare the K and V head dims of the model this process serves (``_KV_HEAD_DIMS``)."""
++    global _KV_HEAD_DIMS
++    _KV_HEAD_DIMS = (int(k_head_dim), int(v_head_dim))
++
++
++def declared_kv_head_dims() -> Optional[Tuple[int, int]]:
++    return _KV_HEAD_DIMS
++
++
++def _head_geometry(head_num: int, head_dim: int, kwargs: dict) -> Tuple[int, int, int]:
++    """(KV heads, K head dim, V head dim) of a pool SGLang builds with ``head_num``, ``head_dim`` and ``kwargs``.
++
++    Without a declaration (``declare_kv_head_dims``) every layer's K and V are ``head_dim`` wide and any other dim is
++    refused. With one, the pool reads upstream's MHA pool arguments the way upstream does (a window pool's
++    ``swa_head_num`` / ``swa_head_dim`` / ``swa_v_head_dim``, else ``head_num`` / ``head_dim`` / ``v_head_dim``) and
++    refuses dims other than the declared ones: the graphs read pages of exactly those widths."""
++    if _KV_HEAD_DIMS is None:
++        _refuse_other_head_dims(head_dim, kwargs)
++        return head_num, head_dim, head_dim
++    heads = kwargs.get("swa_head_num") if kwargs.get("swa_head_num") is not None else head_num
++    k_dim = kwargs.get("swa_head_dim") if kwargs.get("swa_head_dim") is not None else head_dim
++    v_dim = next((kwargs[k] for k in ("swa_v_head_dim", "v_head_dim") if kwargs.get(k) is not None), k_dim)
++    if (k_dim, v_dim) != _KV_HEAD_DIMS:
++        raise ValueError(f"the Neuron KV pool was asked for K {k_dim} / V {v_dim} wide pages, and the served model's "
++                         f"graphs read K {_KV_HEAD_DIMS[0]} / V {_KV_HEAD_DIMS[1]}")
++    return int(heads), int(k_dim), int(v_dim)
++
+ 
+ class NeuronMHATokenToKVPool(KVCache):
+     # Each page stores its heads contiguously ([blocks, kv_heads, block, head_dim]; packed fp8 K
+@@ -76,7 +116,7 @@ class NeuronMHATokenToKVPool(KVCache):
+         if dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+             self.store_dtype = dtype
+         assert size % page_size == 0, (size, page_size)
+-        _refuse_other_head_dims(head_dim, kwargs)
++        head_num, head_dim, v_head_dim = _head_geometry(head_num, head_dim, kwargs)
+         from sglang_neuron.model_executor import kv_layout
+ 
+         layout = kv_layout.current()
+@@ -89,7 +129,7 @@ class NeuronMHATokenToKVPool(KVCache):
+         self.head_dim = head_dim
+         # SGLang's MHATokenToKVPool exposes these (the unified radix cache and the disaggregation read them)
+         self.k_head_dim = head_dim
+-        self.v_head_dim = head_dim
++        self.v_head_dim = v_head_dim
+         # one kernel block per SGLang page: the whole page, or this rank's page / cp_size tokens of it
+         self.block_size = layout.physical_block_size(page_size)
+         self.kv_cp_interleave = self.block_size
+@@ -123,9 +163,10 @@ class NeuronMHATokenToKVPool(KVCache):
+         size = self.get_kv_size_bytes()
+         self.mem_usage = (sum(size) if isinstance(size, tuple) else size) / GB
+         logger.info(
+-            "Neuron KV pool: layers=%d blocks=%d page=%d block=%d kv_cp=%d kv_heads=%d head_dim=%d dtype=%s (%.2f GB)",
++            "Neuron KV pool: layers=%d blocks=%d page=%d block=%d kv_cp=%d kv_heads=%d head_dim=%d v_head_dim=%d "
++            "dtype=%s (%.2f GB)",
+             layer_num, self.num_blocks, page_size, self.block_size, self.kv_cp_size, self.head_num, head_dim,
+-            self.store_dtype, self.mem_usage,
++            self.v_head_dim, self.store_dtype, self.mem_usage,
+         )
+ 
+     # alloc
+@@ -138,6 +179,8 @@ class NeuronMHATokenToKVPool(KVCache):
+ 
+     def _create_buffers(self):
+         k_shape, shape = self.get_kv_buffer_shape()
++        if self.paired_layers and self.v_head_dim != self.head_dim:
++            raise ValueError("a paired-layer KV pool holds K and V of one head dim")
+         if self.paired_layers:
+             nb = self.num_blocks
+             k_pairs = [torch.zeros((2 * nb, *k_shape[1:]), dtype=self.store_dtype, device=self.kv_device)
+@@ -180,26 +223,28 @@ class NeuronMHATokenToKVPool(KVCache):
+ 
+     # bookkeeping
+     def get_kv_size_bytes(self) -> int:
+-        per = self.num_blocks * self.head_num * self.block_size * self.head_dim * self.store_dtype.itemsize
+-        return per * 2 * self.layer_num
++        per = self.num_blocks * self.head_num * self.block_size * (self.head_dim + self.v_head_dim) \
++            * self.store_dtype.itemsize
++        return per * self.layer_num
+ 
+     def get_kv_buffer_shape(self):
+         """Per-layer K and V buffer shapes."""
+         shape = (self.num_blocks, self.head_num, self.block_size, self.head_dim)
++        v_shape = (self.num_blocks, self.head_num, self.block_size, self.v_head_dim)
+         k_shape = ((self.num_blocks, self.head_num, self.block_size // 2, self.head_dim, 2) if self.fp8_packed_k
+                    else shape)
+-        return torch.Size(k_shape), torch.Size(shape)
++        return torch.Size(k_shape), torch.Size(v_shape)
+ 
+     def get_contiguous_buf_infos(self):
+-        """(ptrs, lens, item_lens): item_len = bytes per page; page p at ptr + p*item_len."""
+-        item_len = self.head_num * self.block_size * self.head_dim * self.store_dtype.itemsize
++        """(ptrs, lens, item_lens): item_len = bytes per page (a K page, then a V page); page p at ptr + p*item_len."""
++        page = self.head_num * self.block_size * self.store_dtype.itemsize
+         from sglang_neuron.backend.device_io import device_address
+ 
+         ptrs = [device_address(t) for t in self.k_buffer] + [device_address(t) for t in self.v_buffer]
+         lens = [t.numel() * t.element_size() for t in self.k_buffer] + [
+             t.numel() * t.element_size() for t in self.v_buffer
+         ]
+-        return ptrs, lens, [item_len] * (2 * self.layer_num)
++        return ptrs, lens, [page * self.head_dim] * self.layer_num + [page * self.v_head_dim] * self.layer_num
+ 
+     # SGLang's KVCache signatures, for its allocators' host copies (Req.offload_kv_cache); a PD decode keeps no
+     # retraction backup ("none", disaggregation.apply_launch_settings), so serving reaches neither
+@@ -219,6 +264,12 @@ class NeuronMHATokenToKVPoolKind(NeuronMHATokenToKVPool, MHATokenToKVPool):
+     this pool doesn't implement are refused."""
+ 
+     def __init__(self, *args, **kwargs):
++        if kwargs.get("enable_kv_cache_copy") and _chain_speculation():
++            # SGLang asks every speculative launch's pool for KV copies (kv_cache_configurator: enable_kv_cache_copy
++            # is speculative_algorithm is not None); a chain draft (EAGLE topk 1, MiMo-V2's MTP; DFLASH) never moves KV, its
++            # accepted run stays at the slots it was verified at, so the option is dropped and move_kv_cache stays
++            # refused (_refuse_mha_methods)
++            kwargs = {**kwargs, "enable_kv_cache_copy": False}
+         _refuse_unsupported_pool_options(kwargs)
+         NeuronMHATokenToKVPool.__init__(self, *args, **kwargs)
+ 
+@@ -249,13 +300,26 @@ class NeuronMHATokenToKVPoolKind(NeuronMHATokenToKVPool, MHATokenToKVPool):
+         buffers = KVBuffers(k=tuple(self.k_buffer), v=tuple(self.v_buffer), k_data_ptrs=None, v_data_ptrs=None,
+                             layout=KVBufferLayout.HND)
+         info = MHABufferInfo(buffers=buffers, page_size=self.page_size, head_num=self.head_num,
+-                             head_dim=self.head_dim, v_head_dim=self.head_dim, dtype=self.store_dtype,
++                             head_dim=self.head_dim, v_head_dim=self.v_head_dim, dtype=self.store_dtype,
+                              device=self.k_buffer[0].device)
+         return (DevicePoolInfo(pool_name=PoolName.KV, indices_from_pool=PoolName.KV,
+                                layer_ids=tuple(range(self.start_layer, self.start_layer + self.layer_num)),
+                                buffer_info=info),)
+ 
+ 
++def _chain_speculation() -> bool:
++    """Whether the launch drafts a chain (EAGLE or DFLASH with --speculative-eagle-topk 1; SGLang resolves DFLASH's to
++    1), whose verify moves no KV."""
++    from sglang.srt.runtime_context import get_spec
++
++    try:
++        spec = get_spec()
++    except ValueError:  # no server context (a pool built by a test): no speculation
++        return False
++    return (str(getattr(spec, "speculative_algorithm", "") or "").upper() in ("EAGLE", "DFLASH")
++            and int(getattr(spec, "speculative_eagle_topk", None) or 1) == 1)
++
++
+ # MHATokenToKVPool keyword arguments whose features this pool does not have, with the value that means "off"
+ _POOL_OPTIONS_OFF = {"post_capture_active": False, "quant_method": None, "kv_cache_layout": None,
+                      "enable_kv_cache_copy": False}
+diff --git a/sglang_neuron/model_executor/async_execution.py b/sglang_neuron/model_executor/async_execution.py
+index 3c52a25..f2d04ac 100644
+--- a/sglang_neuron/model_executor/async_execution.py
++++ b/sglang_neuron/model_executor/async_execution.py
+@@ -51,6 +51,99 @@ _token_io = {"width": 0, "pp": None, "host_ids": False}
+ _inline_results = {"on": False}
+ 
+ 
++# A graph's optional outputs (P3-T04, D-P3-PRE-06; tasks.json conventions.graph_interface.runtime): the DEVICE_ONLY
++# ones stay on the device and are handed over through DeviceOutputs (take_device_output / read_rows), never in a
++# step's readback; the READBACK ones are read with the step's other outputs into ``res.neuron_extra``.
++DEVICE_ONLY_KEYS = frozenset({"final_hidden", "aux_hidden", "row_logits_s", "row_logits_p"})
++READBACK_KEYS = frozenset({"prompt_logprobs"})
++# the outputs whose rows are the step's sampled rows; the other DEVICE_ONLY outputs have a row per forward row
++SAMPLED_ROW_KEYS = frozenset({"row_logits_s"})
++# A sink of the steps' DEVICE_ONLY outputs (a model's test record, models/mimo_v2/rlg_sink.py), called once per step
++# after its outputs are read: sink(device_outputs, outputs, host, kwargs, n_real, phase, launch_event, host_logits)
++_DEVICE_OUTPUT_SINK = None
++
++
++def set_device_output_sink(sink) -> None:
++    """Register the sink of the steps' device-only outputs (None removes it)."""
++    global _DEVICE_OUTPUT_SINK
++    _DEVICE_OUTPUT_SINK = sink
++
++
++def device_output_sink():
++    return _DEVICE_OUTPUT_SINK
++
++
++class DeviceOutput(collections.namedtuple("DeviceOutput", ("tensor", "launch_event", "row_map"))):
++    """A device-only output handed over by take_device_output: the device tensor, the launch event a consumer orders
++    itself after, and the row map (per output row: the request's index in the batch and its position, -1 for a padding
++    row; int64 [rows, 2] on the host)."""
++
++
++class DeviceOutputs:
++    """One step's DEVICE_ONLY outputs. ``take_device_output(name)`` transfers ownership once (a second take raises);
++    ``read_rows(name, rows)`` reads the output back once (kept on the host for the next call), waiting for the launch,
++    and returns the listed rows as FP32 without transferring it. After ``release`` (the step was read, refused or
++    dropped) both return None. ``row_maps``: a callable returning ``{"sampled": [S, 2], "forward": [T, 2]}`` int64
++    (graph_runner builds it from the step's positions), called once when a row map is first needed."""
++
++    def __init__(self, outputs: dict, launch_event, row_maps=None):
++        self._outputs = dict(outputs)
++        self.launch_event = launch_event
++        self._row_maps_fn = row_maps
++        self._row_maps = None
++        self._taken = set()
++        self._host = {}
++        self._released = None
++        self._lock = threading.RLock()
++
++    def names(self) -> frozenset:
++        with self._lock:
++            return frozenset(self._outputs)
++
++    def row_map(self, name: str):
++        with self._lock:
++            if self._row_maps is None and self._row_maps_fn is not None:
++                self._row_maps = self._row_maps_fn()
++            if self._row_maps is None:
++                return None
++            return self._row_maps["sampled" if name in SAMPLED_ROW_KEYS else "forward"]
++
++    def take_device_output(self, name: str):
++        with self._lock:
++            if name in self._taken:
++                raise RuntimeError(f"the device output {name!r} of this step was taken already")
++            if self._released is not None or name not in self._outputs:
++                if self._released is not None:
++                    logger.debug("device output %r after release (%s)", name, self._released)
++                return None
++            row_map = self.row_map(name)
++            self._taken.add(name)
++            self._host.pop(name, None)
++            return DeviceOutput(self._outputs.pop(name), self.launch_event, row_map)
++
++    def read_rows(self, name: str, rows):
++        with self._lock:
++            if self._released is not None or name not in self._outputs:
++                return None
++            if name not in self._host:
++                from sglang_neuron.backend import device_io
++
++                self._host[name] = device_io.readback(self._outputs[name], self.launch_event)
++            host = self._host[name]
++        import torch
++
++        return host.index_select(0, torch.as_tensor(list(rows), dtype=torch.int64)).float()
++
++    def release(self, reason: str = "read") -> None:
++        """Drop every device-only output not taken (and the host copies); later takes and reads return None."""
++        with self._lock:
++            if self._outputs:
++                logger.debug("releasing device outputs %s (%s)", sorted(self._outputs), reason)
++            self._outputs.clear()
++            self._host.clear()
++            self._released = reason
++
++
+ def configure(width: int, inline_results: bool = False, pp=None, host_ids: bool = False) -> None:
+     """Set the relay's decode token I/O from the runtime that serves this process's decode graphs, at its construction
+     (NeuronModelRuntime.__init__, for a runtime of decode graphs; a prefill-only runtime leaves the width 0): the fixed
+@@ -332,7 +425,7 @@ class StepAssembly:
+ 
+ class PendingSample:
+     def __init__(self, outputs, n_real, keep_alive=None, launch_event=None, phase=None, vocab_size=None,
+-                 assemble=None):
++                 assemble=None, device_outputs=None):
+         """``launch_event``: the event recorded right after the launch that produced ``outputs``
+         (backend.device_io.after_launch; None in a CPU-mode process), which their readback waits for. ``phase``: the
+         launch's phase ("prefill", "decode"), recorded on its token vector (``neuron_phase``), so the token relay never
+@@ -340,8 +433,13 @@ class PendingSample:
+         vocabulary, which every sampled id is below (refuse_invalid_token_ids, refuse_bad_spec_rows; None bounds the
+         ids by their sign alone). ``assemble``: a StepAssembly when the step ran as several launches; its tokens are
+         then read from the assembly's parts, and ``outputs["token_ids"]`` (the last launch's vector) is only the
+-        step's handle for the relay."""
++        step's handle for the relay. ``device_outputs``: the step's DEVICE_ONLY outputs (DeviceOutputs; graph_runner
++        takes them out of ``outputs``), released once the step is read (after the device-output sink) or refused; the
++        READBACK outputs (``READBACK_KEYS``) in ``outputs`` are read with the tokens into the materialized dict."""
+         self.outputs = outputs
++        self.device_outputs = device_outputs
++        self._sink_args = keep_alive if device_outputs is not None or _DEVICE_OUTPUT_SINK is not None else None
++        self.phase = phase
+         self.n_real = n_real
+         self.vocab_size = vocab_size
+         self.keep_alive = keep_alive
+@@ -351,6 +449,9 @@ class PendingSample:
+         self._cpu = None
+         self._refused = None
+         self.top_logprobs_nums = ()
++        # a prefill's input-logprob rows and width (managers/prompt_logprobs; general_plugin._sample_on_device records
++        # them), filled into the result once the step is read (take_pending_sample)
++        self.prompt_logprob_rows = None
+         # the token relay reaches the step's readback through its token vector (_TokenGroup.cpu); a weak reference, so
+         # a dropped sample still leaves _pending_samples
+         outputs["token_ids"].neuron_pending = weakref.ref(self)
+@@ -364,9 +465,12 @@ class PendingSample:
+             wanted = []
+             if return_logprob:
+                 wanted = ["logprobs", "top_vals", "top_ids"] if any(self.top_logprobs_nums) else ["logprobs"]
+-            # the tokens on the first read, and every wanted output the host lacks, in one readback
++            # the tokens on the first read, and every wanted output the host lacks, in one readback; the READBACK
++            # outputs on the first read
+             reads = [key for key in wanted if key in self.outputs and (self._cpu is None or key not in self._cpu)]
+-            if self._cpu is None:
++            first = self._cpu is None
++            if first:
++                reads += sorted(key for key in READBACK_KEYS if key in self.outputs and key not in reads)
+                 reads.insert(0, "token_ids")
+             if reads:
+                 from sglang_neuron.backend import device_io
+@@ -403,7 +507,11 @@ class PendingSample:
+                         self.outputs["token_ids"].neuron_host_tokens = self._cpu["tokens"]
+                     except RuntimeError as exc:
+                         self._refused = exc
+-                self._cpu.update((key, value[:self.n_real]) for key, value in host.items())
++                # a READBACK output has one row per forward row (a prefill's prompt logprobs), not per sampled row
++                self._cpu.update((key, value if key in READBACK_KEYS else value[:self.n_real])
++                                 for key, value in host.items())
++                if first:
++                    self._after_first_read()
+             if self._refused is not None:  # on every read, whichever thread (copy or drain) read the step first
+                 raise self._refused
+             for key in wanted:
+@@ -414,6 +522,35 @@ class PendingSample:
+             return self._cpu
+ 
+ 
++    def _after_first_read(self) -> None:
++        """The device-output sink (once, a step that passed), then the release of the device-only outputs not taken
++        (they are not in ``outputs``: graph_runner took them out)."""
++        sink, args, self._sink_args = _DEVICE_OUTPUT_SINK, self._sink_args, None
++        try:
++            if sink is not None and self._refused is None:
++                sink(self.device_outputs, self.outputs, self._cpu, args or {}, self.n_real, self.phase,
++                     self.launch_event, None)
++        finally:
++            self.release("refused" if self._refused is not None else "read")
++
++    def take_device_output(self, name: str):
++        """DeviceOutputs.take_device_output of this step (None without device-only outputs or after release)."""
++        return None if self.device_outputs is None else self.device_outputs.take_device_output(name)
++
++    def read_rows(self, name: str, rows):
++        """DeviceOutputs.read_rows of this step (None without device-only outputs or after release)."""
++        return None if self.device_outputs is None else self.device_outputs.read_rows(name, rows)
++
++    def release(self, reason: str = "dropped") -> None:
++        """Release the step's device-only outputs (a cancelled, refused or failed step)."""
++        if self.device_outputs is not None:
++            self.device_outputs.release(reason)
++        for key in DEVICE_ONLY_KEYS:
++            self.outputs.pop(key, None)
++            if _newest_launch["outputs"] is self.outputs:
++                _newest_launch["outputs"].pop(key, None)
++
++
+ def mark_pending(res, pending: PendingSample):
+     """Mark ``res`` (a step's LogitsProcessorOutput) as the result of an async launch, and return it. Every pending
+     result is built here.
+@@ -769,6 +906,14 @@ def take_pending_sample(result, return_logprob: bool) -> None:
+         if any(nums):
+             logits_output.next_token_top_logprobs_val = [sample["top_vals"][i, :k] for i, k in enumerate(nums)]
+             logits_output.next_token_top_logprobs_idx = [sample["top_ids"][i, :k] for i, k in enumerate(nums)]
++        if pending.prompt_logprob_rows is not None:
++            from sglang_neuron.managers import prompt_logprobs
++
++            rows, width = pending.prompt_logprob_rows
++            if "prompt_logprobs" not in sample:
++                raise RuntimeError("a prefill with input logprobs read no prompt_logprobs (the prefill graph returns "
++                                   "them only with prompt logprobs on)")
++            prompt_logprobs.fill(logits_output, sample["prompt_logprobs"], rows, width)
+     logits_output.neuron_pending_sample = None
+ 
+ 
+diff --git a/sglang_neuron/model_executor/graph_runner.py b/sglang_neuron/model_executor/graph_runner.py
+index 4ef0dd5..b4577a9 100644
+--- a/sglang_neuron/model_executor/graph_runner.py
++++ b/sglang_neuron/model_executor/graph_runner.py
+@@ -21,6 +21,7 @@ copy, and a device token future passes through as it is.
+ from __future__ import annotations
+ 
+ import contextlib
++import functools
+ import logging
+ import os
+ import time
+@@ -37,6 +38,8 @@ from sglang.srt.model_executor.runner.base_runner import BaseRunner
+ 
+ from sglang_neuron import envs
+ from sglang_neuron.attention.backend import NeuronForwardMetadata
++from sglang_neuron.model_executor.async_execution import (DEVICE_ONLY_KEYS, READBACK_KEYS, DeviceOutputs,
++                                                          device_output_sink)
+ from sglang_neuron.model_executor.runtime_init import SCRATCHPAD_PAGE_MB, neuron_device
+ 
+ logger = logging.getLogger(__name__)
+@@ -54,6 +57,45 @@ def pp_batch_fingerprint(md, token_ids, rids=None) -> int:
+     return zlib.crc32(head + md.seq_lens.to(torch.int64).contiguous().numpy().tobytes() + ids + requests)
+ 
+ 
++def _row_maps(kwargs: dict, n_real: int, phase) -> dict:
++    """The row maps of a step's device-only outputs (async_execution.DeviceOutputs): per row, the request's index in the
++    batch and the position, -1 for a padding row. ``sampled``: the sampled rows (a decode's rows; a prefill chunk's
++    sampled row, request 0); ``forward``: every forward row (a decode's rows; a prefill chunk's rows up to its sampled
++    one, request 0, the rest padding)."""
++    from sglang_neuron.backend import device_io
++
++    positions, sampled = (device_io.readback(kwargs[name], None).reshape(-1).to(torch.int64)
++                          for name in ("positions", "sampling_positions"))
++    if phase == "prefill":
++        rows = positions.shape[0]
++        forward = torch.full((rows, 2), -1, dtype=torch.int64)
++        last = int(sampled[0]) if sampled.numel() else -1
++        forward[:last + 1, 0] = 0
++        forward[:last + 1, 1] = positions[:last + 1]
++        picked = torch.full((sampled.shape[0], 2), -1, dtype=torch.int64)
++        picked[:n_real, 0] = torch.arange(n_real)
++        picked[:n_real, 1] = positions.index_select(0, sampled[:n_real])
++        return {"sampled": picked, "forward": forward}
++    rows = positions.shape[0]
++    forward = torch.full((rows, 2), -1, dtype=torch.int64)
++    forward[:n_real, 0] = torch.arange(n_real)
++    forward[:n_real, 1] = positions[:n_real]
++    return {"sampled": forward, "forward": forward}
++
++
++# A graph that returns a dict with an ``aux`` record ({"logits", "aux"}, and possibly other outputs) hands ``aux`` to
++# this sink (a model's numerical-test record, models/mimo_v2/taps.py), called as sink(aux, kwargs, n_real, phase,
++# launch_event) after the launch; the step then goes on with the other outputs (``logits`` alone: a plain Tensor
++# output). None: such an output is refused.
++_AUX_OUTPUT_SINK = None
++
++
++def set_aux_output_sink(sink) -> None:
++    """Register the sink of graphs that return ``{"logits", "aux"}`` (None removes it)."""
++    global _AUX_OUTPUT_SINK
++    _AUX_OUTPUT_SINK = sink
++
++
+ def _output_tensor(out):
+     """One output tensor of a step, for a host read that waits for it: the sampled tokens, a stage's boundary, or the
+     host sampler's logits."""
+@@ -991,10 +1033,11 @@ class NeuronModelRuntime:
+         self, md: NeuronForwardMetadata, token_ids: torch.Tensor, bucket: int,
+         temperatures: Optional[torch.Tensor] = None, token_plan=None,
+         seeds: Optional[torch.Tensor] = None, filters: Optional[torch.Tensor] = None, *,
+-        context: Optional[int] = None,
++        context: Optional[int] = None, next_ids: Optional[torch.Tensor] = None,
+     ) -> dict:
+         """Pad exact SGLang metadata to a compiled bucket, a decode's table to its ``context`` (by default the whole
+-        context), and build the graph's device kwargs."""
++        context), and build the graph's device kwargs. A prefill graph with prompt logprobs (``prompt_lp``) also takes
++        ``next_ids`` [bucket] int32: the given rows' (managers/prompt_logprobs.next_ids), -1 elsewhere."""
+         from sglang_neuron.backend.device_io import upload, upload_many
+         from sglang_neuron.mem_cache import hybrid_swa
+ 
+@@ -1149,6 +1192,11 @@ class NeuronModelRuntime:
+         )
+         if token_control is not None:
+             out["token_control"] = token_control
++        if md.is_prefill and int(getattr(getattr(self, "model_graph", None), "prompt_lp", 0) or 0):
++            nxt = torch.full((T,), -1, dtype=torch.int32)
++            if next_ids is not None:
++                nxt[:next_ids.shape[0]] = next_ids.to(torch.int32)
++            out["next_ids"] = upload(nxt, dev)
+         from sglang_neuron.sampling import DRAWING_MODES
+ 
+         if self.sampler_mode in DRAWING_MODES:
+@@ -1264,16 +1312,49 @@ class NeuronModelRuntime:
+                 else:
+                     out = self.compiled(**kwargs)
+             launch_event = device_io.after_launch()
++        # the streamed dispatch of a dict output (D-P3-PRE-06, conventions.graph_interface.runtime (2)): the taps'
++        # aux record to its sink, the DEVICE_ONLY outputs out of the readback (DeviceOutputs), then the rest as before
++        device_outputs = None
++        if isinstance(out, dict):
++            if "aux" in out:
++                self._sink_aux(out["aux"], kwargs, n_real, phase, launch_event, direct)
++                out = {key: value for key, value in out.items() if key != "aux"}
++            only = [key for key in out if key in DEVICE_ONLY_KEYS]
++            if only:
++                if direct is not None:
++                    raise RuntimeError(f"a direct-submit step returned the device-only outputs {only}, which only the "
++                                       "full call path hands over")
++                device_outputs = DeviceOutputs({key: out[key] for key in only}, launch_event,
++                                               row_maps=functools.partial(_row_maps, kwargs, n_real, phase))
++                out = {key: value for key, value in out.items() if key not in DEVICE_ONLY_KEYS}
++            if set(out) == {"logits"}:
++                out = out["logits"]
+         if tr is not None:
+             tr.add("submit", s0, time.time_ns(), phase or "-")
+         if capture is not None:
+             capture.after(_output_tensor(out))
+         if launch_only:
+             return out, launch_event
++        sink = device_output_sink()
+         if isinstance(out, torch.Tensor):
+             # the host sampler's logits (SGLANG_NEURON_SAMPLER=host), for SGLang's sampler in ModelRunner.sample
+             logits = device_io.readback(out, launch_event)[:n_real].float()
+-            return LogitsProcessorOutput(next_token_logits=logits, hidden_states=None)
++            res = LogitsProcessorOutput(next_token_logits=logits, hidden_states=None)
++            if sink is not None or device_outputs is not None:
++                res.neuron_device_outputs = device_outputs
++                self._device_output_sink(sink, device_outputs, {}, None, kwargs, n_real, phase, launch_event, logits)
++            return res
++        if "logits" in out and "token_ids" not in out:
++            # the host sampler's logits with READBACK outputs beside them (a dict with token_ids is a device sampler's,
++            # whatever else it holds): one readback
++            keys = list(out)
++            host = dict(zip(keys, device_io.readback_many([out[key] for key in keys], launch_event)))
++            logits = host.pop("logits")[:n_real].float()
++            res = LogitsProcessorOutput(next_token_logits=logits, hidden_states=None)
++            res.neuron_extra = {key: value for key, value in host.items() if key in READBACK_KEYS}
++            res.neuron_device_outputs = device_outputs
++            self._device_output_sink(sink, device_outputs, out, None, kwargs, n_real, phase, launch_event, logits)
++            return res
+         fixed_tokens = bool(self.decode_token_width)
+         # the host-ids mode (a megakernel runtime that takes its ids on the host): a step of any row count within its
+         # outputs is pending (the pending sample reads its real rows), and an idle call is never read
+@@ -1288,14 +1369,17 @@ class NeuronModelRuntime:
+             res = LogitsProcessorOutput(next_token_logits=torch.zeros((n_real, 0), dtype=torch.float32),
+                                         hidden_states=None)
+             return mark_pending(res, PendingSample(out, n_real, keep_alive=kwargs, launch_event=launch_event,
+-                                                   phase=phase, vocab_size=self.vocab_size))
++                                                   phase=phase, vocab_size=self.vocab_size,
++                                                   device_outputs=device_outputs))
+         if self.async_execution and (self.host_input_ids or self.idle_unread) and n_real == 0 \
+                 and not (self.async_idle_completion and phase == "decode"):
+             self.retain_unread(out, keep_alive=kwargs)
+             return LogitsProcessorOutput(next_token_logits=torch.zeros((0, 0), dtype=torch.float32),
+                                          hidden_states=None)
+         host = device_io.readback_many(list(out.values()), launch_event)  # one wait for every output
+-        sample = {key: value[:n_real] for key, value in zip(out, host)}
++        # a READBACK output has one row per forward row (a prefill's prompt logprobs), not per sampled row
++        sample = {key: value if key in READBACK_KEYS else value[:n_real] for key, value in zip(out, host)}
++        extra = {key: sample.pop(key) for key in list(sample) if key in READBACK_KEYS}
+         res = LogitsProcessorOutput(next_token_logits=torch.zeros((n_real, 0), dtype=torch.float32),
+                                     hidden_states=None)
+         sample["tokens"] = sample.pop("token_ids").to(torch.int64)
+@@ -1303,10 +1387,42 @@ class NeuronModelRuntime:
+         # rows are checked where the copy thread materializes them (PendingSample.materialize)
+         from sglang_neuron.model_executor.async_execution import refuse_invalid_token_ids
+ 
+-        refuse_invalid_token_ids(sample["tokens"], self.vocab_size)
++        try:
++            refuse_invalid_token_ids(sample["tokens"], self.vocab_size)
++        except RuntimeError:
++            if device_outputs is not None:
++                device_outputs.release("refused")
++            raise
+         res.neuron_sample = sample
++        if extra:
++            res.neuron_extra = extra
++        if device_outputs is not None or sink is not None:
++            res.neuron_device_outputs = device_outputs
++            self._device_output_sink(sink, device_outputs, out, sample, kwargs, n_real, phase, launch_event, None)
+         return res
+ 
++    @staticmethod
++    def _device_output_sink(sink, device_outputs, outputs, host, kwargs, n_real, phase, launch_event, logits):
++        """The registered device-output sink (async_execution.set_device_output_sink) on a synchronous step; the
++        device-only outputs stay with the result (``res.neuron_device_outputs``) for take / read_rows."""
++        if sink is not None:
++            sink(device_outputs, outputs, host, kwargs, n_real, phase, launch_event, logits)
++
++    def _sink_aux(self, aux, kwargs: dict, n_real: int, phase, launch_event, direct) -> None:
++        """A graph's ``aux`` record (the taps, beside its other outputs): hand it to the registered sink. The sink reads
++        the step's record as it returns, so a step whose result is pending (async execution) or that a direct submit
++        runs is refused."""
++        if _AUX_OUTPUT_SINK is None:
++            raise RuntimeError("the graph returned an aux record ({'logits', 'aux'}) and no aux sink is registered "
++                               "(graph_runner.set_aux_output_sink)")
++        if self.async_execution:
++            raise RuntimeError("the graph returned an aux record, which is read as the step returns, under async "
++                               "execution; launch with --disable-overlap-schedule")
++        if direct is not None:
++            raise RuntimeError("the graph returned an aux record on a direct-submit step, which skips the step's "
++                               "outputs; the aux record needs the full call path")
++        _AUX_OUTPUT_SINK(aux, kwargs, n_real, phase, launch_event)
++
+     def _submit(self, kwargs: dict, phase=None):
+         """Launch one call of the family's graph with ``kwargs``; its device outputs and launch event, nothing read (a
+         megakernel step's calls, read together through step_output)."""
+@@ -1365,7 +1481,8 @@ class NeuronModelRuntime:
+         if not getattr(self, "pp_active", False):
+             if pp_proxy is not None:
+                 raise RuntimeError("a pipeline boundary reached a runtime that is not a pipeline stage")
+-            kwargs = self.build_model_inputs(md, token_ids=token_ids, bucket=bucket, **self._sampling_kwargs(fb))
++            kwargs = self.build_model_inputs(md, token_ids=token_ids, bucket=bucket, **self._sampling_kwargs(fb),
++                                             **self._prompt_logprob_kwargs(fb, md))
+             return self._run(kwargs, n_real=1, phase="prefill")
+         fingerprint = pp_batch_fingerprint(md, token_ids, getattr(fb, "rids", None))
+         try:
+@@ -1378,6 +1495,16 @@ class NeuronModelRuntime:
+             raise
+         return self._run_stage(kwargs, 1, "prefill", fingerprint)
+ 
++    def _prompt_logprob_kwargs(self, fb, md) -> dict:
++        """``next_ids`` of a prefill forward with input logprobs, for a prefill graph with prompt logprobs
++        (managers/prompt_logprobs.next_ids); empty for any other graph or forward."""
++        if not int(getattr(getattr(self, "model_graph", None), "prompt_lp", 0) or 0):
++            return {}
++        from sglang_neuron.managers import prompt_logprobs
++
++        ids = prompt_logprobs.next_ids(fb, md.num_tokens)
++        return {} if ids is None else {"next_ids": ids}
++
+     # pipeline stage
+     def _poison_seam_after_receive(self, cause: str) -> None:
+         """A step that received a boundary and failed before its forward never releases the slots: the seam is out of
+diff --git a/sglang_neuron/models/catalog.py b/sglang_neuron/models/catalog.py
+index 5b550c1..f4a4966 100644
+--- a/sglang_neuron/models/catalog.py
++++ b/sglang_neuron/models/catalog.py
+@@ -123,6 +123,9 @@ class ModelSpec:
+     # the --speculative-algorithm names (upper case) the model's own speculative worker serves
+     # (model_executor.spec_worker); every other model refuses speculative decoding
+     speculative_algorithms: tuple = ()
++    # those of them the worker also serves under SGLang's overlap schedule, which SGLang would otherwise turn off for
++    # an EAGLE-family algorithm on its host device (sglang_patches.spec_overlap_schedule)
++    speculative_overlap: tuple = ()
+     # the PD decode layouts (capability.DecodeLaunchLayout) the model's decode is built for: a decode launched in one
+     # is served over its nodes, at its logical NC degree, with its DCP groups inside the DP-attention groups
+     # (serving_policy.declared_decode_layout); a launch over more than one node is refused for every other model
+@@ -227,6 +230,17 @@ MODELS = {
+                                        # every rank plans each step's programs from the DP-attention cohort snapshot
+                                        # (models/qwen35/megakernel.py); its async decode reads its ids from device tokens
+                                        megakernel=MegakernelServing(dp_steps_from_exchange=True, async_steps=True)),
++    # MiMo-V2 (models/mimo_v2): the text backbone in bfloat16 over the dequantized FP8 / MXFP4 checkpoint, its sliding
++    # layers' KV in SGLang's window pool; its launch rules refuse media requests (models/mimo_v2/launch.py)
++    "MiMoV2ForCausalLM": ModelSpec(package="sglang_neuron.models.mimo_v2",
++                                   kv_cache_dtypes=("auto", "bf16", "bfloat16"),
++                                   quantizations=("fp8",),
++                                   hybrid_swa_memory=True,
++                                   launch_hooks="sglang_neuron.models.mimo_v2.launch",
++                                   # multi-layer EAGLE over the checkpoint's MTP layers and DFLASH over its dflash/
++                                   # draft (models/mimo_v2/spec_worker.py, D-P3-DFL-01)
++                                   speculative_algorithms=("EAGLE", "DFLASH"),
++                                   speculative_overlap=("EAGLE", "DFLASH")),
+     "DeepseekV2ForCausalLM": ModelSpec(package="sglang_neuron.models.deepseek_v2",
+                                        kv_cache_dtypes=("auto", "bf16", "bfloat16"), prefill_holds_prior=True),
+     # GLM-5.2 (models/glm52), one host whose PD role picks its giga kernel (sglang_model.py) and one set of
+diff --git a/sglang_neuron/platform.py b/sglang_neuron/platform.py
+index 92dfad1..4303038 100644
+--- a/sglang_neuron/platform.py
++++ b/sglang_neuron/platform.py
+@@ -553,6 +553,15 @@ def check_host_sampler(server_args, megakernel=None, spec=None) -> None:
+     from sglang_neuron.sglang_patches import source_guard
+ 
+     if sampling.sampler_mode() != sampling.HOST_SAMPLER:
++        from sglang_neuron import host_fallback
++
++        if host_fallback.serves(spec):
++            # the host fallback masks a grammar's rows through the same CPU branch as the host sampler
++            source_guard.check_targets(_HOST_SAMPLER_SOURCES_MD5, __name__)
++            if getattr(server_args, "enable_strict_thinking", False):
++                raise ValueError("--enable-strict-thinking with the device sampler's host fallback: strict thinking "
++                                 "masks with XGrammarGrammarBackend.apply_vocab_mask, which takes device logits only; "
++                                 f"launch without it, or with {host_fallback.ENV}=0")
+         return
+     source_guard.check_targets(_HOST_SAMPLER_SOURCES_MD5, __name__)
+     asked = host_sampler_unserved(server_args, megakernel, spec)
+@@ -655,8 +664,11 @@ class NeuronSRTPlatform(SRTPlatform, NeuronDeviceMixin):
+         # on SGLang's "cpu" device the decode graph runner is built only with torch.compile on, whatever decode graph
+         # backend resolves, even a PD prefill server's disabled one (cuda_graph_setup.capture_decode_graph)
+         server_args.enable_torch_compile = True
+-        # the device sampler refuses constrained requests at admission; the host sampler uses SGLang's grammar backend
+-        if sampling.sampler_mode() != sampling.HOST_SAMPLER:
++        # the device sampler refuses constrained requests at admission; the host sampler, and a device sampler's host
++        # fallback (host_fallback.py, which resamples a grammar's rows on the host), use SGLang's grammar backend
++        from sglang_neuron import host_fallback
++
++        if sampling.sampler_mode() != sampling.HOST_SAMPLER and not host_fallback.serves(spec):
+             server_args.grammar_backend = "none"
+         # SGLang's idle mem-leak check counts pool slots the NEFF still holds
+         # between steps; make it a warning.
+@@ -680,6 +692,17 @@ class NeuronSRTPlatform(SRTPlatform, NeuronDeviceMixin):
+         served = serving_policy.current().speculative_algorithm
+         return bool(served) and str(algorithm).upper() == served
+ 
++    def supports_speculative_draft_attention_backend(self, algorithm: str, backend: str) -> bool:
++        """SGLang's DFLASH resolution (arg_groups.speculative_hook._resolve_dflash_draft_attention_backend) asks for the
++        draft's attention backend: a served algorithm's draft runs in the model's own programs, which this platform's
++        backend (``neuron``) names; SGLang builds no draft attention backend for it."""
++        return self.supports_speculative_algorithm(algorithm) and str(backend) == self.get_default_attention_backend()
++
++    def get_default_speculative_draft_attention_backend(self, algorithm: str) -> str:
++        if not self.supports_speculative_algorithm(algorithm):
++            raise NotImplementedError(f"--speculative-algorithm {algorithm} is not served on Neuron for this model")
++        return self.get_default_attention_backend()
++
+     def get_speculative_worker_cls(self, algorithm: str):
+         """SGLang's built-in speculative workers do not run on Neuron: every algorithm gets the platform's worker, which
+         builds the loaded model's own worker or refuses."""
+@@ -770,9 +793,10 @@ class NeuronSRTPlatform(SRTPlatform, NeuronDeviceMixin):
+         return cls
+ 
+     def get_quantization_config(self, quantization: str):
+-        # MXFP4 experts and a Quark export's weights run in the model's own kernels; SGLang gets an inert config for
+-        # the name (check_quantization refuses either name for a model that does not list it)
+-        if quantization in ("mxfp4", "quark"):
++        # MXFP4 experts, a Quark export's weights and MiMo-V2's FP8 / MXFP4 weights run in the model's own kernels;
++        # SGLang gets an inert config for the name (check_quantization refuses each name for a model that does not list
++        # it)
++        if quantization in ("mxfp4", "quark", "fp8"):
+             from sglang_neuron.quant import passthrough_config
+ 
+             return passthrough_config(quantization)
+diff --git a/sglang_neuron/quant.py b/sglang_neuron/quant.py
+index 7f4c499..54ed5b1 100644
+--- a/sglang_neuron/quant.py
++++ b/sglang_neuron/quant.py
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ """The quantization configs SGLang gets for a quantized checkpoint on Neuron whose model loads the quantized weights
+-into its own kernels: an MXFP4 checkpoint and a Quark export. Each config quantizes nothing: it gives no layer a
+-quantization method."""
++into its own kernels: an MXFP4 checkpoint, a Quark export and an FP8 checkpoint (MiMo-V2's FP8 blocks with MXFP4
++experts). Each config quantizes nothing: it gives no layer a quantization method."""
+ 
+ from __future__ import annotations
+ 
+@@ -52,10 +52,20 @@ class NeuronQuarkPassthroughQuantConfig(NeuronPassthroughQuantConfig):
+         return "quark"
+ 
+ 
++class NeuronFp8PassthroughQuantConfig(NeuronPassthroughQuantConfig):
++    """An FP8 checkpoint's config (MiMo-V2: FP8 128 x 128 blocks, MXFP4 experts), which the model's own weight
++    mapping reads (models/mimo_v2/weights.py)."""
++
++    @classmethod
++    def get_name(cls) -> str:
++        return "fp8"
++
++
+ _PASSTHROUGH = {config.get_name(): config
+-                for config in (NeuronPassthroughQuantConfig, NeuronQuarkPassthroughQuantConfig)}
++                for config in (NeuronPassthroughQuantConfig, NeuronQuarkPassthroughQuantConfig,
++                               NeuronFp8PassthroughQuantConfig)}
+ 
+ 
+ def passthrough_config(name: str) -> type:
+-    """The inert config class SGLang gets for the quantization method ``name`` (mxfp4 or quark)."""
++    """The inert config class SGLang gets for the quantization method ``name`` (mxfp4, quark or fp8)."""
+     return _PASSTHROUGH[name]
+diff --git a/sglang_neuron/sampling.py b/sglang_neuron/sampling.py
+index e1cf422..732e796 100644
+--- a/sglang_neuron/sampling.py
++++ b/sglang_neuron/sampling.py
+@@ -520,7 +520,8 @@ def request_is_greedy(obj, preferred=None) -> bool:
+     return get("top_k", -1) == 1 or get("temperature", 1.0) < GREEDY_TEMPERATURE or get("max_new_tokens") == 0
+ 
+ 
+-def validate_device_sampling_request(obj, mode: str, preferred=None, deterministic=False, host_serves=False):
++def validate_device_sampling_request(obj, mode: str, preferred=None, deterministic=False, host_serves=False,
++                                     host_fallback=False):
+     """Reject options the sampler of ``mode`` cannot serve, before scheduling.
+ 
+     Checks the raw request merged over the server's preferred sampling params (before
+@@ -528,7 +529,9 @@ def validate_device_sampling_request(obj, mode: str, preferred=None, determinist
+     negative one is left to SamplingParams.verify). A request at exactly GREEDY_TEMPERATURE keeps its temperature and
+     its filters, so it is a sampled request. ``deterministic`` is the server's --enable-deterministic-inference, under
+     which SGLang seeds every row that sets no seed. The host sampler applies every option but a seed and beam search.
+-    ``host_serves``: this launch could run the host sampler instead, so a refusal of an option it serves says so."""
++    ``host_serves``: this launch could run the host sampler instead, so a refusal of an option it serves says so.
++    ``host_fallback``: this server resamples the rows of penalties, min_new_tokens, a logit bias and grammars on the
++    host (host_fallback.py), so those are admitted."""
+     get = _request_params(obj, preferred)
+     hint = _ON_HOST if host_serves else ""
+     top_k = get("top_k", -1)
+@@ -587,7 +590,7 @@ def validate_device_sampling_request(obj, mode: str, preferred=None, determinist
+             f"{what} would return n identical samples on the Neuron device sampler: SGLang gives the copies of an "
+             f"n > 1 fan-out the request's one SamplingParams, so they share one seed and their noise keys match at "
+             f"every position; {fix}")
+-    _validate_device_sampler_features(obj, get, hint)
++    _validate_device_sampler_features(obj, get, hint, host_fallback=host_fallback)
+ 
+ 
+ # appended to a device-sampler refusal of an option the host sampler serves, on a launch that could run it
+@@ -599,16 +602,18 @@ def _refuse_beam_search(get):
+         raise ValueError("Beam search is not supported on Neuron")
+ 
+ 
+-def _validate_device_sampler_features(obj, get, hint=""):
+-    """Options no device sampler mode applies (penalties, processors, beam, logprob forms)."""
+-    if (get("frequency_penalty", 0) != 0 or get("presence_penalty", 0) != 0
+-            or get("repetition_penalty", 1) != 1):
++def _validate_device_sampler_features(obj, get, hint="", host_fallback=False):
++    """Options no device sampler mode applies (penalties, processors, beam, logprob forms); with ``host_fallback`` the
++    penalties, min_new_tokens, logit bias and grammars are served on the host (host_fallback.py)."""
++    if not host_fallback and (get("frequency_penalty", 0) != 0 or get("presence_penalty", 0) != 0
++                              or get("repetition_penalty", 1) != 1):
+         raise ValueError(f"Penalties are not applied by the Neuron device sampler{hint}")
+-    if get("min_new_tokens", 0):
++    if not host_fallback and get("min_new_tokens", 0):
+         raise ValueError(f"Minimum-length token masking (min_new_tokens={get('min_new_tokens')}) is not applied by "
+                          f"the Neuron device sampler{hint}")
+     _refuse_beam_search(get)
+-    constrained = [name for name in ("logit_bias", "json_schema", "regex", "ebnf", "structural_tag") if get(name)]
++    constrained = [] if host_fallback else [name for name in ("logit_bias", "json_schema", "regex", "ebnf",
++                                                              "structural_tag") if get(name)]
+     if getattr(obj, "custom_logit_processor", None):
+         constrained.append("custom_logit_processor")
+     if constrained:
+diff --git a/sglang_neuron/sglang_patches/mimo_v2_fused_qkv_tp.py b/sglang_neuron/sglang_patches/mimo_v2_fused_qkv_tp.py
+new file mode 100644
+index 0000000..d6e442d
+--- /dev/null
++++ b/sglang_neuron/sglang_patches/mimo_v2_fused_qkv_tp.py
+@@ -0,0 +1,62 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Let SGLang's MiMo-V2 attention-TP check accept a TP the Neuron weight mapping serves.
++
++``model_hook.handle_model_specific_adjustments`` refuses a ``MiMoV2ForCausalLM`` launch whose effective attention TP
++does not divide the checkpoint's fused-qkv interleave (``get_mimo_v2_fused_qkv_expected_tp_size``: 4, the KV-head
++count), because SGLang's own loader takes whole TP4 shards of ``qkv_proj``. The Neuron graphs load the checkpoint with
++their own mapping, which de-interleaves the four shards and takes each rank's query and KV-head rows at any attention TP
++that divides the query heads (models/mimo_v2/weights.py; the model's launch rules refuse the others,
++models/mimo_v2/config.launch_problems). For a MiMo-V2 launch the module answers None (no interleave constraint) to that
++one call, through the name the adjustment imports when it runs; any other launch runs the adjustment unchanged. The
++server arguments are never modified.
++
++The wrapped target and the replaced helper are md5-pinned against upstream SGLang 43881a7.
++
++Upstream: SGLang could leave the check to a platform whose model loads the checkpoint itself; this module then goes
++away.
++"""
++
++from __future__ import annotations
++
++import contextlib
++import importlib
++
++TARGET = "sglang.srt.arg_groups.model_hook.handle_model_specific_adjustments"
++_TARGET_MD5 = "a735fb8d579c5fb17e107828e2546b4b"
++HELPER = "sglang.srt.configs.model_config.get_mimo_v2_fused_qkv_expected_tp_size"
++_HELPER_MD5 = "ffe9726373f082e7a56f83be9f21b518"
++ARCHITECTURE = "MiMoV2ForCausalLM"
++
++
++@contextlib.contextmanager
++def _no_interleave_constraint(model_config):
++    original = model_config.get_mimo_v2_fused_qkv_expected_tp_size
++    model_config.get_mimo_v2_fused_qkv_expected_tp_size = lambda hf_config: None
++    try:
++        yield
++    finally:
++        model_config.get_mimo_v2_fused_qkv_expected_tp_size = original
++
++
++def handle_model_specific_adjustments(original_fn, server_args, *args, **kwargs):
++    from sglang.srt.configs import model_config
++
++    from sglang_neuron.models import catalog
++
++    if ARCHITECTURE not in catalog.architectures(server_args):
++        return original_fn(server_args, *args, **kwargs)
++    with _no_interleave_constraint(model_config):
++        return original_fn(server_args, *args, **kwargs)
++
++
++def _resolve(dotted: str):
++    module_name, _, name = dotted.rpartition(".")
++    return getattr(importlib.import_module(module_name), name)
++
++
++def register(registry, around) -> None:
++    from sglang_neuron.sglang_patches import source_guard
++
++    source_guard.check(_resolve(TARGET), _TARGET_MD5, TARGET, __name__)
++    source_guard.check(_resolve(HELPER), _HELPER_MD5, HELPER, __name__)
++    registry.register(TARGET, handle_model_specific_adjustments, around)
+diff --git a/sglang_neuron/sglang_patches/mimo_v2_multimodal.py b/sglang_neuron/sglang_patches/mimo_v2_multimodal.py
+new file mode 100644
+index 0000000..e000564
+--- /dev/null
++++ b/sglang_neuron/sglang_patches/mimo_v2_multimodal.py
+@@ -0,0 +1,131 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Two changes to SGLang's MiMo-V2 multimodal input path for a Neuron launch (P3-T36, D-P3-MM-01, D-P3-MM-03 (3)).
++
++1. ``MiMoProcessor.has_audio_track``: without torchcodec (the serving image has no FFmpeg shared libraries for it,
++   D-P3-MM-03) SGLang raises for every video request. Video audio tracks are not served on Neuron (D-P3-ORCH-01 (6),
++   GAP-MM-VIDEO-AUDIO), so when torchcodec is unavailable the probe opens the video with PyAV: no audio stream gives
++   False, as torchcodec does on the GPU for such a video; a video with an audio stream is refused with a ValueError
++   (HTTP 400) that says so. With torchcodec the upstream function runs unchanged.
++2. ``TokenizerManager._create_tokenized_object``: a MiMo-V2 multimodal launch refuses, with a ValueError (HTTP 400,
++   the server keeps serving), a request whose image, video or audio item has more embedding rows than the device
++   encoder cache holds, or whose items that one prefill chunk reaches (the resolved --chunked-prefill-size, the
++   largest prefill bucket) hold more cache blocks together than the cache (models/mimo_v2/encoder_cache.check_limits;
++   the cache's blocks follow SGLANG_NEURON_MIMO_ENC_CACHE_BLOCKS and the context length, as on the schedulers). The
++   check runs here because the processed items are known only after the processor; a scheduler that met such a
++   request would fail the step.
++
++Both run in the launching (tokenizer manager) process. The replaced and wrapped functions are md5-pinned against
++upstream SGLang 43881a7.
++
++Upstream: SGLang could fall back to PyAV for the audio-track probe, and give a platform a per-request hook over the
++processed multimodal inputs; this module then goes away.
++"""
++
++from __future__ import annotations
++
++import importlib
++
++PROCESSOR = "sglang.srt.multimodal.processors.mimo_v2"
++PROBE = ("sglang.srt.multimodal.processors.mimo_v2", "MiMoProcessor.has_audio_track")
++_PROBE_MD5 = "c23f2b44306a867545114bce6a25ae1c"
++TOKENIZE = "sglang.srt.managers.tokenizer_manager.TokenizerManager._create_tokenized_object"
++_TOKENIZE_TARGET = ("sglang.srt.managers.tokenizer_manager", "TokenizerManager._create_tokenized_object")
++_TOKENIZE_MD5 = "c628809d74a6d31661bcbccf147f7982"
++ARCHITECTURE = "MiMoV2ForCausalLM"
++
++_original_probe = None
++
++
++def _source(path_or_data):
++    """The bytes or path PyAV opens, resolved as the upstream probe resolves them (a URL through SGLang's guarded
++    downloader, never handed to FFmpeg)."""
++    import base64
++    import os
++    from io import BytesIO
++
++    if isinstance(path_or_data, str) and path_or_data.startswith(("http://", "https://")):
++        from sglang.srt.utils.common import download_remote_media
++
++        path_or_data = download_remote_media(path_or_data, timeout=int(os.getenv("REQUEST_TIMEOUT", "10")))
++    if isinstance(path_or_data, bytes):
++        return BytesIO(path_or_data)
++    if isinstance(path_or_data, str) and path_or_data.startswith("data:") and ";base64," in path_or_data:
++        return BytesIO(base64.b64decode(path_or_data.split(";base64,")[1]))
++    if isinstance(path_or_data, str) and path_or_data.startswith("file://"):
++        from urllib.parse import unquote, urlparse
++
++        return unquote(urlparse(path_or_data).path)
++    return path_or_data
++
++
++def has_audio_track(path_or_data) -> bool:
++    module = importlib.import_module(PROCESSOR)
++    if getattr(module, "AudioDecoder", None) is not None:
++        return _original_probe(path_or_data)
++    import av
++
++    with av.open(_source(path_or_data)) as container:
++        audio_streams = len(container.streams.audio)
++    if audio_streams:
++        raise ValueError("this video has an audio track: MiMo-V2 on Neuron serves the video frames of a request, not "
++                         "its audio track; send the video without audio, or the audio as a separate audio item")
++    return False
++
++
++def create_tokenized_object(original_fn, self, obj, input_text, input_ids, input_embeds=None, mm_inputs=None,
++                            *args, **kwargs):
++    if mm_inputs is not None and getattr(mm_inputs, "mm_items", None) and _is_mimo_multimodal(self):
++        from sglang_neuron.models.mimo_v2 import encoder_cache
++
++        units = encoder_cache.units_of(mm_inputs, _tokenizer_spec(self), int(_audio_group(self)))
++        encoder_cache.check_limits(units, encoder_cache.capacity_blocks(int(self.context_len)), _chunk(self))
++    return original_fn(self, obj, input_text, input_ids, input_embeds, mm_inputs, *args, **kwargs)
++
++
++def _is_mimo_multimodal(manager) -> bool:
++    cached = getattr(manager, "_neuron_mimo_mm", None)
++    if cached is None:
++        from sglang_neuron.models import catalog
++
++        args = manager.server_args
++        cached = ARCHITECTURE in catalog.architectures(args) and bool(getattr(args, "enable_multimodal", None))
++        manager._neuron_mimo_mm = cached
++    return cached
++
++
++def _chunk(manager) -> int:
++    """The largest prefill chunk of the launch: SGLang's resolved --chunked-prefill-size (the plugin's largest prefill
++    bucket, graph_runner), or the context length without chunked prefill."""
++    from sglang.srt.arg_groups.overrides import resolution_result
++
++    chunk = int(resolution_result(manager.server_args, "chunked_prefill_size", 0) or 0)
++    return chunk if chunk > 0 else int(manager.context_len)
++
++
++def _tokenizer_spec(manager):
++    spec = getattr(manager, "_neuron_mimo_audio_spec", None)
++    if spec is None:
++        import os
++
++        from sglang_neuron.models.mimo_v2 import audio
++
++        spec = audio.AudioTokenizerSpec.from_dir(os.path.join(manager.server_args.model_path, "audio_tokenizer"))
++        manager._neuron_mimo_audio_spec = spec
++    return spec
++
++
++def _audio_group(manager) -> int:
++    cfg = getattr(manager.model_config.hf_config, "audio_config", None) or {}
++    return int(cfg.get("group_size", 4) if isinstance(cfg, dict) else getattr(cfg, "group_size", 4))
++
++
++def register(registry, around) -> None:
++    global _original_probe
++    from sglang_neuron.sglang_patches import source_guard
++
++    source_guard.check_targets({PROBE: _PROBE_MD5, _TOKENIZE_TARGET: _TOKENIZE_MD5}, __name__)
++    cls = importlib.import_module(PROBE[0]).MiMoProcessor
++    if _original_probe is None:
++        _original_probe = cls.__dict__["has_audio_track"].__func__
++        cls.has_audio_track = staticmethod(has_audio_track)
++    registry.register(TOKENIZE, create_tokenized_object, around)
+diff --git a/sglang_neuron/sglang_patches/quantization_registry.py b/sglang_neuron/sglang_patches/quantization_registry.py
+index 492dd91..40160dc 100644
+--- a/sglang_neuron/sglang_patches/quantization_registry.py
++++ b/sglang_neuron/sglang_patches/quantization_registry.py
+@@ -7,6 +7,10 @@ so on Neuron the name would be refused outright. The entry added here is the ine
+ which the platform's ``get_quantization_config`` also returns. A registry that already maps ``mxfp4`` to another
+ class is refused rather than replaced.
+ 
++An FP8 checkpoint (MiMo-V2's ``quant_method: fp8``) needs no entry: upstream registers ``fp8`` on every platform, so the
++registry check passes and the platform answers the name with the inert ``NeuronFp8PassthroughQuantConfig``. The module
++checks that the name is registered, since the platform is asked only for a registered name.
++
+ The relied-on target, ``layers.quantization.get_quantization_config`` (the registry check comes before the platform
+ lookup), is md5-pinned against upstream SGLang 43881a7.
+ 
+@@ -19,10 +23,12 @@ from __future__ import annotations
+ TARGET = "sglang.srt.layers.quantization.get_quantization_config"
+ _TARGET_MD5 = "0e857a25d35b20808eaa15920fada97b"
+ NAME = "mxfp4"
++# names upstream registers itself that the platform answers with an inert config (platform.get_quantization_config)
++UPSTREAM_REGISTERED = ("fp8",)
+ 
+ 
+ def register() -> None:
+-    """Add the inert MXFP4 entry to SGLang's registry; idempotent."""
++    """Add the inert MXFP4 entry to SGLang's registry and check the upstream names it relies on; idempotent."""
+     from sglang.srt.layers import quantization
+ 
+     from sglang_neuron.quant import NeuronPassthroughQuantConfig
+@@ -34,3 +40,7 @@ def register() -> None:
+         raise RuntimeError(f"{__name__}: SGLang's quantization registry already maps {NAME!r} to "
+                            f"{have.__module__}.{have.__qualname__}, which the Neuron model does not run")
+     quantization.QUANTIZATION_METHODS[NAME] = NeuronPassthroughQuantConfig
++    missing = [name for name in UPSTREAM_REGISTERED if name not in quantization.QUANTIZATION_METHODS]
++    if missing:
++        raise RuntimeError(f"{__name__}: SGLang's quantization registry has no {', '.join(missing)}, so a checkpoint "
++                           "quantized with it would be refused before the platform answers the name")
+diff --git a/sglang_neuron/sglang_patches/retract_logprob_start.py b/sglang_neuron/sglang_patches/retract_logprob_start.py
+new file mode 100644
+index 0000000..9af6f78
+--- /dev/null
++++ b/sglang_neuron/sglang_patches/retract_logprob_start.py
+@@ -0,0 +1,59 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Keep a retracted request's re-prefill from asking for input-token logprobs the request never asked for.
++
++For a ``return_logprob`` request without prompt logprobs SGLang sets ``logprob_start_len = len(origin_input_ids)``
++(``Scheduler.handle_generate_request``), so its prefill computes none: every chunk's ``extend_logprob_start_len``
++(``compute_extend_logprob_start_len``) reaches the chunk's end. A retract (``Req.reset_for_retract``) keeps that value
++while the re-prefill fills ``origin_input_ids + output_ids``, so the chunk that crosses ``len(origin_input_ids)`` asks
++for input logprobs of the tokens the request already generated. Neuron's prefill graphs return the sampled rows'
++logits only (general_plugin refuses prompt logprobs at admission), the batch result has no ``input_token_logprobs``,
++and ``SchedulerLogprobResultProcessor.add_input_logprob_return_values`` asserts: the scheduler process dies and the
++server with it (P3-T09, job p3-1m-rt, D-P3-1M-08).
++
++Here, AROUND ``Req.reset_for_retract``: once upstream reset the request, a request that asked for no prompt logprobs
++(``logprob_start_len`` at or past its prompt) gets ``logprob_start_len = len(origin_input_ids) + len(output_ids)``,
++the length its re-prefill fills, which is the first prefill's situation again: no chunk computes input logprobs. Its
++output logprobs are untouched (``reset_for_retract`` keeps them, and each step adds its own), and its input logprobs
++stay what its first prefill left (none). A request that asked for prompt logprobs (admission refuses it on Neuron
++today) and one without ``return_logprob`` (``logprob_start_len`` -1) keep upstream's value. ``Req`` limits a prefix
++match to ``logprob_start_len`` (``init_next_round_input``), so the re-prefill may reuse cached KV of the generated
++tokens, as it does for a request without logprobs.
++
++Against GPU SGLang: its re-prefill computes logprobs of the regenerated tokens as input logprobs, which a
++non-streamed response would carry; here it carries none (reports/P3/gaps.md GAP-1M-RETRACT-LP).
++
++Upstream: none on GPU. The hook goes away once Neuron's prefill returns input logprobs (prompt_lp, P3 p3-api) and
++fills them for these rows.
++
++Targets md5-pinned against upstream SGLang 43881a7: ``Req.reset_for_retract`` (wrapped); relied on:
++``compute_extend_logprob_start_len`` (no input logprobs when the start reaches the fill), ``Scheduler.
++handle_generate_request`` (the default start) and ``SchedulerLogprobResultProcessor.add_input_logprob_return_values``
++(the assertion)."""
++
++from __future__ import annotations
++
++_SB = "sglang.srt.managers.schedule_batch"
++TARGET = f"{_SB}.Req.reset_for_retract"
++_TARGETS_MD5 = {
++    (_SB, "Req.reset_for_retract"): "2d5b8589e89922d7d8f4ca3b9726b96c",
++    (_SB, "compute_extend_logprob_start_len"): "dc5e5b1a6e5e1b12ae4032cb2543cb4b",
++    ("sglang.srt.managers.scheduler", "Scheduler.handle_generate_request"): "95cffb16d7831c2a13f398e4620845cd",
++    ("sglang.srt.managers.scheduler_components.logprob_result_processor",
++     "SchedulerLogprobResultProcessor.add_input_logprob_return_values"): "a0844d8e033c0493167b712c92894a7c",
++}
++
++
++def reset_for_retract(original_fn, self, *args, **kwargs):
++    """AROUND Req.reset_for_retract: a request without prompt logprobs starts its logprobs at the re-prefill's end."""
++    out = original_fn(self, *args, **kwargs)
++    prompt = len(self.origin_input_ids)
++    if self.return_logprob and self.logprob_start_len >= prompt:
++        self.logprob_start_len = prompt + len(self.output_ids)
++    return out
++
++
++def register(registry, around) -> None:
++    from sglang_neuron.sglang_patches import source_guard
++
++    source_guard.check_targets(_TARGETS_MD5, __name__)
++    registry.register(TARGET, reset_for_retract, around)
+diff --git a/sglang_neuron/sglang_patches/spec_overlap_schedule.py b/sglang_neuron/sglang_patches/spec_overlap_schedule.py
+new file mode 100644
+index 0000000..9a7c037
+--- /dev/null
++++ b/sglang_neuron/sglang_patches/spec_overlap_schedule.py
+@@ -0,0 +1,47 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Keep SGLang's overlap schedule for a speculative algorithm the launch's model's own worker serves under it.
++
++Upstream ``arg_groups.speculative_hook._disable_overlap_schedule_for_cpu`` turns the overlap schedule off for EAGLE-
++family and NGRAM decoding whenever SGLang's device is ``cpu``, and the platform sets that device (its tensors live on the
++host) before SGLang resolves the speculative arguments. A model whose own speculative worker serves the overlap schedule
++declares the algorithm in its catalog entry (catalog.ModelSpec.speculative_overlap; MiMo-V2's EAGLE worker,
++models/mimo_v2/spec_worker.py, D-P3-MTP-02); for its launch the pass leaves the schedule as the launch set it. Every
++other launch runs upstream's pass. ``_handle_eagle_family`` calls the pass by its module-level name, so the wrapper is
++the one it calls. A launch hook: SGLang resolves the arguments in the launching process.
++
++Target md5-pinned against upstream SGLang 43881a7: ``_disable_overlap_schedule_for_cpu``."""
++
++from __future__ import annotations
++
++_MODULE = "sglang.srt.arg_groups.speculative_hook"
++TARGET = f"{_MODULE}._disable_overlap_schedule_for_cpu"
++_TARGET_MD5 = "3467bf613f546a21806ab3e43e36e52e"
++
++
++def served_with_overlap(server_args) -> bool:
++    """Whether the launch's model's own speculative worker serves its --speculative-algorithm under the overlap
++    schedule."""
++    from sglang_neuron.models import catalog
++
++    algorithm = str(getattr(server_args, "speculative_algorithm", None) or "").upper()
++    if not algorithm:
++        return False
++    try:
++        _, spec = catalog.model_spec(server_args)
++    except ValueError:
++        return False
++    return algorithm in tuple(spec.speculative_overlap)
++
++
++def keep_overlap(original_fn, server_args, *args, **kwargs):
++    """AROUND _disable_overlap_schedule_for_cpu: skipped for a model whose worker serves the overlap schedule."""
++    if served_with_overlap(server_args):
++        return None
++    return original_fn(server_args, *args, **kwargs)
++
++
++def register(registry, around) -> None:
++    from sglang_neuron.sglang_patches import source_guard
++
++    source_guard.check_targets({(_MODULE, "_disable_overlap_schedule_for_cpu"): _TARGET_MD5}, __name__)
++    registry.register(TARGET, keep_overlap, around)
+-- 
+2.43.0
+
