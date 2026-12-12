@@ -381,13 +381,19 @@ Apache-2.0，见 [LICENSE](LICENSE)。模型权重由小米以 MIT 许可证发�
 
 ## 后续性能优化方向（stay tuned）
 
-这个版本的目标是完整、可用的部署。后续版本做性能优化，方向如下：
+这个版本的目标是完整、可用的部署，实测数字见 [results/](results/)。后续版本做性能优化。下面是候选方向，不附预估数字：每一项
+都先实测并核对精度，再决定是否保留。
 
-- **decode 的 KV 读取**：减少每个 decode 步读取的 KV，长上下文 profile 上尤其重要。
-- **prefill bucket 与 FP8 prefill**：调整 prefill chunk 的 bucket，加快 FP8 prefill。
-- **专家放置**：按负载放置和复制专家，代替固定的连续切分。
-- **常规 kernel 融合（算子融合）**：把注意力、MoE 与采样中常见的算子链融合成更少的 kernel。
+- **MoE decode 只读被选中的专家**：decode batch 小时，专家 kernel 只处理至少被一行选中的本地专家，不再遍历全部本地专家。
+- **FP8 prefill block GEMM kernel**：给 prefill 图中 FP8 块缩放的线性层写 NKI kernel。
+- **decode attention 读 KV 的方式**：一次 kernel 调用处理多少行，长上下文怎样分段。
+- **prefill bucket、decode 批档位与 prefill 序列并行**：按 profile 调整 prefill chunk 的 bucket 与 decode 批大小档位（少编译
+  一些图）；prefill 的 norm、残差与路由按 rank 切分计算。
+- **专家放置**：按负载放置专家，并为 prefill 复制热专家，代替按 rank 固定连续切分。
+- **常规算子融合**：RMSNorm + FP8 激活量化 + GEMM；残差加和 + norm；router（打分、bias、top-8、归一化）合成一个 kernel；
+  RoPE 与 KV cache 写入并进 attention kernel。
 - **冷启动编译并发**：提高第一次启动时编译图的并行度，让新配置更快 ready。
+- **OpenAI 兼容层的短提示开销**：找出并减少文本请求经 OpenAI 兼容 API 时、相比 token id 请求多出的首 token 前耗时。
 - **megakernel**（整层或整步融合）：评估中。
 
 Stay tuned.

@@ -13,7 +13,7 @@ Flow: launch the instance → pull the image, patch sglang-neuron, build the ser
 start the server → send requests → test → benchmark.
 
 This release is about a working, complete deployment; performance work comes next
-([last section](#performance-work-ahead-stay-tuned)).
+([last section](#performance-roadmap-stay-tuned)).
 
 ## Contents
 
@@ -33,7 +33,7 @@ This release is about a working, complete deployment; performance work comes nex
 - [Repository layout](#repository-layout)
 - [Related resources](#related-resources)
 - [License](#license)
-- [Performance work ahead (stay tuned)](#performance-work-ahead-stay-tuned)
+- [Performance roadmap (stay tuned)](#performance-roadmap-stay-tuned)
 
 ## Overview
 
@@ -411,16 +411,28 @@ Every file is described in [docs/development.md](docs/development.md).
 Apache-2.0, see [LICENSE](LICENSE). The model weights are MIT-licensed by Xiaomi and are not included. Third-party
 sources are listed in [NOTICE](NOTICE).
 
-## Performance work ahead (stay tuned)
+## Performance roadmap (stay tuned)
 
-This release targets a complete, working deployment. The next releases work on speed, in these directions:
+This release targets a complete, working deployment; its measured numbers are in [results/](results/). The next
+releases work on speed. The directions below are candidates, listed without estimates: each one is measured and
+checked for accuracy before it is kept.
 
-- **Decode KV reads**: read less KV per decode step, in particular on the long-context profile.
-- **Prefill buckets and FP8 prefill**: better prefill chunk buckets and a faster FP8 prefill path.
-- **Expert placement**: place and replicate experts by load instead of a fixed contiguous split.
-- **Kernel fusion**: fuse the common operator chains of attention, MoE and sampling into fewer kernels.
+- **MoE decode reads only the selected experts**: for small decode batches, run the expert kernel over the local
+  experts that at least one row selected instead of over all local experts.
+- **FP8 prefill block-GEMM kernel**: an NKI kernel for the FP8 block-scaled linear layers of the prefill graphs.
+- **How decode attention reads the KV cache**: how many rows one kernel call serves and how a long context is split
+  into segments.
+- **Prefill buckets, decode batch sizes and prefill sequence parallelism**: fewer or different prefill chunk buckets
+  and decode batch-size buckets per profile (fewer graphs to compile), and the prefill's norms, residuals and routing
+  split over the ranks.
+- **Expert placement**: place the experts by load, and replicate hot experts for prefill, instead of a fixed
+  contiguous split over the ranks.
+- **Common operator fusion**: RMSNorm + FP8 activation quantization + GEMM; residual add + norm; the router (scores,
+  bias, top-8, normalization) as one kernel; RoPE and the KV-cache write inside the attention kernel.
 - **Cold-start compile concurrency**: compile the graphs of a first start with more parallelism, so a new
   configuration is ready sooner.
+- **Short-prompt overhead in the OpenAI-compatible layer**: find and cut the extra time before the first token that
+  text requests through the OpenAI-compatible API take compared with token-id requests.
 - **Megakernel** (whole-layer or whole-step fusion): under evaluation.
 
 Stay tuned.
