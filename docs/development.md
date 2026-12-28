@@ -38,12 +38,11 @@
   | `patches/sglang-neuron/0004-mimo_v2-CPU-and-device-tests.patch` | 测试（`tests/mimo_v2/`），部署不运行这些测试 |
 
 - 开发时这些改动是一系列较小的 commit。本 repo 把它们按上表合成 4 个 patch：每个改动文件只属于一个 patch，内容取自开发分支
-  最终 tree 中的完整文件，所以 4 个 patch 依次打上后的 tree 与开发分支相同（`995208da539cb1e3f013139fda80b6b564e759a9`），
+  最终 tree 中的完整文件，所以 4 个 patch 依次打上后的 tree 与开发分支相同（`283aae025ef454b72d21c523eddb34e415715dc1`），
   在 trn2.48xlarge 上验证过的就是这份代码。只打前 1–3 个 patch 的中间状态没有单独测试，部署总是打全部 4 个。
 - patch 的作者是本 repo 的作者（patch 第 2 行 `From:`；`git am` 用它作 commit author，不影响 tree）。
-- 代码注释与测试里有开发过程中的记录编号（例如 `D-…`、`P3-T…`、`GAP-…`、`AGG-…` 形式的标签），它们是开发记录的索引，
-  只是文字标签，不含密钥、IP、账号或主机名，也不影响代码；改注释会改变 tree，所以这一版保留，后续版本清理。
-  测试文件里的默认路径（例如开发服务器上的产物目录）只在开发环境的测试中使用，部署不用这些测试。
+- 测试的 golden data 与 CPU 参照代码不随本 repo 发布；默认路径在 `$MIMO_ROOT` 下，可用环境变量（各测试文件开头列出）改到别处。部署
+  不运行这些测试。
 - `scripts/setup_source.sh` 先按 `sources.lock.json` 核对每个 patch 文件的 sha256，再依次 `git am`，最后要求
   `HEAD^{tree}` 等于 `expected_tree`。tree 只由代码内容决定，与 commit 的作者、时间和 message 无关。
 - 更新 patch：在 checkout 的 `mimo-v2.6-flash` 分支上提交，把改动按上表的主题整理成 4 个 commit（每个文件只属于一个），然后
@@ -60,19 +59,19 @@ git clone -q https://github.com/sgl-project/sglang-neuron /tmp/sglang-neuron-che
 git -C /tmp/sglang-neuron-check checkout -q -b mimo-v2.6-flash 4e2432622bfab2c6663d12286a6813ef1a40bfe6
 for p in patches/sglang-neuron/*.patch; do git -C /tmp/sglang-neuron-check am -q "$PWD/$p" || break; done
 git -C /tmp/sglang-neuron-check rev-parse 'HEAD^{tree}'
-# 995208da539cb1e3f013139fda80b6b564e759a9
+# 283aae025ef454b72d21c523eddb34e415715dc1
 git -C /tmp/sglang-neuron-check diff --stat 4e2432622bfab2c6663d12286a6813ef1a40bfe6 HEAD | tail -1
-#  111 files changed, 25871 insertions(+), 50 deletions(-)
+#  124 files changed, 27824 insertions(+), 56 deletions(-)
 ```
 
-4 次 `git am` 都返回 0。与开发分支逐文件比较：`git ls-tree -r HEAD` 的 1146 个条目（路径、mode、blob）完全相同，111 个改动
+4 次 `git am` 都返回 0。与开发分支逐文件比较：`git ls-tree -r HEAD` 的 1158 个条目（路径、mode、blob）完全相同，124 个改动
 文件逐字节相同。`scripts/setup_source.sh`（新的 `MIMO_ROOT`，只克隆、打 patch、核对 tree）的输出：
 
 ```
 4 patch files match sources.lock.json
 [setup_source.sh] ... cloning https://github.com/sgl-project/sglang-neuron
 [setup_source.sh] ... applied 4 patches
-[setup_source.sh] ... sglang-neuron tree 995208da539cb1e3f013139fda80b6b564e759a9 matches sources.lock.json (...)
+[setup_source.sh] ... sglang-neuron tree 283aae025ef454b72d21c523eddb34e415715dc1 matches sources.lock.json (...)
 ```
 
 退出码 0。
@@ -93,5 +92,5 @@ git -C /tmp/sglang-neuron-check diff --stat 4e2432622bfab2c6663d12286a6813ef1a40
 
 `check_independence.sh` 把 repo（不含 `.git`）复制到临时目录，在那里运行检查 2、3，加上每个 `.py` 的 `py_compile`、每个
 `.sh` 的 `bash -n`，并搜索开发引用（内部记录编号、开发路径）与 commit hash。`patches/` 不参加后两项搜索（原因见第 2 节）；
-读者需要的固定上游引用（Hugging Face revision、sglang-neuron 基线 commit 与期望 tree、SGLang commit）在允许清单里。
+读者需要的固定上游引用（Hugging Face revision、sglang-neuron 基线 commit 与期望 tree、SGLang commit、NOTICE 中借用代码的上游 commit）在允许清单里。
 `scan_sensitive.sh` 扫描包括 `patches/` 在内的全部文本文件。

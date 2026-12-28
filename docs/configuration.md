@@ -55,6 +55,16 @@ bash scripts/serve.sh --profile 8k-host            # 文本，host sampler
 tool_choice 直接返回 400（默认由 host 兜底服务，[limitations.md](limitations.md) 第 3.3 节）。插件全部环境变量的登记表在
 sglang-neuron checkout 的 `docs/guides/reference-configuration.md`；只用于测试的开关不要在服务中打开。
 
+### 可选的性能参数（默认关闭）
+
+两项都不在默认配置里，打开后编译出不同的图（第一次启动要重新编译），启用前请自行测量。下面的读数来自开发过程中的
+早期版本，只说明大致量级。
+
+| 选项 | 怎么开 | 实测收益 | 代价 |
+|---|---|---|---|
+| `8k` 用 4096 token 的 prefill chunk | `8k` profile 的 `--chunked-prefill-size` 改为 4096 | 约 6K token 提示的 TTFT 2336 → 2284 ms（−2.2%），TPOT 12.36 → 11.39 ms | 空缓存冷启动约长 8.6 分钟（3633 → 4147 s）；ready 时每核 HBM 少 1.21 GiB |
+| FP8 qkv NKI kernel（prefill） | 环境变量 `SGLANG_NEURON_MIMO_FP8_QKV_NKI=1` | `1m` 8K 提示 TTFT 约 −3%（3113 → 3013 ms） | `1m` 长时负载服务期每核最小 HBM 少约 0.6 GiB（3.25 → 2.65 GiB）；输出数值与默认不同，一次 GSM8K 1,319 题的下游比较没有通过（少对 2 题，恰好越过 1 个标准误的界限），所以默认关闭 |
+
 ## 3. 容器与路径
 
 `scripts/serve.sh` 用 `docker run -d` 启动名为 `mimo-sglang`（`CONTAINER`）的容器：
@@ -85,14 +95,22 @@ sglang-neuron checkout 的 `docs/guides/reference-configuration.md`；只用于�
 - 目录：`$CACHE_BASE/<镜像 tag>/<插件 tree hash 前 12 位>/<profile>-<spec>/{neff,hlo,nki}`。镜像、插件代码或任何影响图的
   参数（context、chunk、并发、KV 池、投机、多模态、top logprobs 宽度、prompt logprobs）一变，就是新的目录，第一次启动
   要冷编译。
-- 启动时长（`scripts/serve.sh` 到 "The server is fired up and ready to roll!"，含容器创建、插件安装和 SGLang warmup），
-  本 release 的验证运行实测（[results/validation.md](../results/validation.md) 第 1 节）：
+- 启动时长，当前版本实测。`1m`、`8k` 的 MTP k = 3 两行的空缓存读数取自按 README 从零部署的一次演练，从 `scripts/serve.sh`
+  开始到 "The server is fired up and ready to roll!"，含容器创建、插件安装和 SGLang warmup（[results/bench_summary.md](../results/bench_summary.md)
+  第 3 节）。其余各行是发布的代码在与 `docker/Dockerfile` 指令相同的镜像上、每个配置从空编译缓存各启动一次的读数，从启动
+  server 容器到 ready。命中缓存的两个读数没有在发布的 patch 上重测，取自测量用代码上同一配置的会话；测量用代码与发布的
+  patch 编译出的设备程序逐程序相同。
 
   | 配置 | 空缓存（冷编译） | 命中缓存 |
   |---|---|---|
-  | `1m`，MTP k = 3 | 5560 s（约 1.5 小时） | 3731–3765 s（约 1 小时） |
-  | `8k`，MTP k = 3 | 4475 s（约 1 小时 15 分钟） | 3513–3524 s（约 1 小时） |
-  | `8k-host` | 5401 s（此前在同一代码上的运行，validation.md 第 7 节） | — |
+  | `1m`，MTP k = 3 | 3170 s（约 53 分钟） | 2847 s（约 47 分钟） |
+  | `1m`，无投机（`--spec off`） | 3024 s（约 50 分钟） | — |
+  | `8k`，MTP k = 3 | 3050 s（约 51 分钟） | 2754 s（约 46 分钟） |
+  | `8k`，MTP k = 2 | 3026 s（约 50 分钟） | — |
+  | `8k`，MTP k = 1 | 2966 s（约 49 分钟） | — |
+  | `8k`，DFlash | 3031 s（约 51 分钟） | — |
+  | `8k`，无投机 | 2962 s（约 49 分钟） | — |
+  | `8k-host` | 2786 s（约 46 分钟） | — |
 - 缓存与权重都在实例存储 NVMe 上，实例停止（或 Capacity Block 结束、换实例）即丢失；要保留时先复制到 EBS / S3。在另一台
   实例上复用编译缓存没有验证过。
 
@@ -103,7 +121,9 @@ sglang-neuron checkout 的 `docs/guides/reference-configuration.md`；只用于�
 - `scripts/memwatch.sh` 随 server 启动，每秒读 `/proc/meminfo`：MemAvailable 低于 150 GiB 或已用内存达到 1.36e12 B 时
   `docker kill` server 容器并记录进程表，避免整机 OOM；本次运行的主机内存峰值写在 `$RUN_DIR/memwatch.json`。
   `MEMWATCH=0` 关闭（不建议）。
-- 建议再给 sshd 设 `OOMScoreAdjust=-1000`（systemd drop-in），主机内存紧张时仍能登录。
+- 建议再给 sshd 设 `OOMScoreAdjust=-1000`（systemd drop-in），主机内存紧张时仍能登录。注意：从 SSH 会话启动的进程会继承这个
+  值，要在自己启动的长时间任务里把它写回 0（`echo 0 > /proc/self/oom_score_adj`，不需要权限），否则会出现
+  [troubleshooting.md](troubleshooting.md) 第 12 节的日志风暴。
 
 ## 7. RoPE 表自检
 
@@ -116,7 +136,7 @@ sglang-neuron checkout 的 `docs/guides/reference-configuration.md`；只用于�
 ## 8. 改参数之前
 
 - 不要在 `1m` 上提高 `--max-total-tokens`、`--swa-full-tokens-ratio`、`--max-running-requests` 或 encoder cache
-  （`SGLANG_NEURON_MIMO_ENC_CACHE_BLOCKS`）：每核 HBM 余量约 2.49 GiB（[limitations.md](limitations.md) 第 1.2 节）。
+  （`SGLANG_NEURON_MIMO_ENC_CACHE_BLOCKS`）：服务期每核 HBM 余量约 3.75–3.79 GiB，2.5 GiB 是预警线（[limitations.md](limitations.md) 第 1.2 节）。
 - 调小 `--swa-full-tokens-ratio` 时，开 MTP 的窗口池至少要等于含 draft token 的需求（[limitations.md](limitations.md) 第 1.3 节）。
 - 改任何影响图的参数都要冷编译；改完后用 neuron-monitor 测服务期全程的每核最小 HBM，并跑 `scripts/smoke_test.sh` 与
   `scripts/api_tests.sh`。

@@ -1,6 +1,9 @@
 # 实测结果
 
-这里放本 release 在 sglang-neuron tree 995208da（基线加本仓库的 patch）与 [docker/Dockerfile](../docker/Dockerfile)
+[bench_summary.md](bench_summary.md) 与 `bench/` 在当前版本的代码上测得（测量时的代码与发布的 patch 只差注释和测试结果字段里的
+字符串，编译出的设备程序相同）。[validation.md](validation.md) 是上一版的验证读数。
+
+这里放上一版代码与 [docker/Dockerfile](../docker/Dockerfile)
 同一指令构建的镜像上的实测结果。测量条件与数字的两类来源（本 release 的验证运行、此前在同一代码与镜像上的运行）写在
 [validation.md](validation.md) 第 0 节。
 

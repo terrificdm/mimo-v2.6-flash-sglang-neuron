@@ -47,6 +47,34 @@ server 运行在官方 SGLang Neuron 容器镜像（按 digest 固定）加三�
 
 本 release 的实测结果（benchmark、启动时长、HBM、主机内存）：[results/](results/)。
 
+### 性能
+
+`1m` profile，MTP k = 3，一台 trn2.48xlarge；输入为随机 token id（投机解码的最坏情况），3 次中位数。最后两列是本部署的
+数值除以 vLLM Neuron 部署同一负载的数值（小于 1 表示本部署更快）。完整表格与口径见
+[results/bench_summary.md](results/bench_summary.md)。
+
+| 输入 / 输出，并发 | TTFT | TPOT | 输出吞吐 tok/s | TTFT 对 vLLM | TPOT 对 vLLM |
+|---|--:|--:|--:|--:|--:|
+| 512 / 128, c1 | 280 ms | 13.1 ms | 65.5 | 1.34 | 0.88 |
+| 512 / 128, c4 | 478 ms | 33.5 ms | 102.5 | 1.34 | 1.22 |
+| 8,192 / 512, c1 | 1,407 ms | 10.7 ms | 74.4 | 1.61 | 0.93 |
+| 8,192 / 512, c4 | 3,443 ms | 23.8 ms | 130.1 | 2.15 | 0.97 |
+| 32,768 / 256, c1 | 5,435 ms | 14.6 ms | 27.9 | 1.48 | 0.86 |
+| 131,072 / 128, c1 | 22,780 ms | 23.4 ms | 5.0 | 1.45 | 1.42 |
+| 30K needle 提示，首次请求 | 5.26 s | — | — | 1.63 | — |
+| 940K needle 提示，首次请求 | 205.7 s | — | — | 1.38 | — |
+
+### 本版本的优化
+
+每一项都通过了与模型其余部分相同的精度检查才保留。数字是与本 repo 上一版的比较。
+
+- **长提示 prefill**：在 attention TP 上做序列并行；4096 / 8192 token 的 chunk 用 `index_put` 写 KV 页。8K–131K 提示的
+  TTFT 降到原来的 1/2.4–1/2.9（32K：15.7 → 5.4 s）；940K needle 首次请求 505 → 206 s。
+- **短提示**：prefill 整页写 KV，去掉了填充 chunk 的慢路径。自然文本 TTFT 1.42 → 0.25 s，图像 / 视频 / 音频 TTFT 约
+  1.25 → 0.3 s。
+- **decode**：不超过 4 行的一步只运行本行选中的本地专家（单并发 TPOT 17.6 → 13.1 ms）。
+- **启动**：warm-up 先把图的编译排进队列；首次启动 `1m` 5,560 → 3,170 s，`8k` 4,475 → 3,050 s。
+
 ## 前提条件
 
 **实例**
@@ -75,7 +103,7 @@ DLAMI 自带 Neuron 驱动、`neuron-ls` / `neuron-monitor` 与 Docker。当前�
 > |---|---|
 > | 基础容器镜像 | `public.ecr.aws/neuron/pytorch-inference-sglang-neuron`，digest 见 [sources.lock.json](sources.lock.json)（tag `v0.1.0-neuron-py314-sdk-2.33.0-ubuntu26.04`） |
 > | SGLang | 43881a7（镜像自带，不修改） |
-> | sglang-neuron | `4e24326` + 本 repo 的 4 个 patch（tree `995208da`） |
+> | sglang-neuron | `4e24326` + 本 repo 的 4 个 patch（tree `283aae02`） |
 > | 容器内的 Neuron SDK | 2.33.0 |
 > | 主机 | DLAMI Neuron SDK 2.33.1，Ubuntu 24.04，Neuron 驱动 2.31.8 |
 >
@@ -112,7 +140,7 @@ bash scripts/setup.sh           # 拉基础镜像、克隆并给 sglang-neuron �
 - `setup.sh` 依次运行三个脚本（也可以单独运行）：
   - `pull_image.sh` 按 digest 拉基础镜像（约 41 GB）并核对 digest；
   - `setup_source.sh` 克隆 sgl-project/sglang-neuron，checkout `4e24326`，按 [sources.lock.json](sources.lock.json) 核对每个
-    patch 的 sha256，用 `git am` 依次打上 4 个 patch，要求得到的 tree 等于 `995208da539cb1e3f013139fda80b6b564e759a9`；
+    patch 的 sha256，用 `git am` 依次打上 4 个 patch，要求得到的 tree 等于 `283aae025ef454b72d21c523eddb34e415715dc1`；
   - `build_image.sh` 用 [docker/Dockerfile](docker/Dockerfile) 构建 `mimo-sglang-neuron:openai-2.8.0-mm`：基础镜像加
     `openai==2.8.0`（`/v1/responses` 需要）、`torchaudio==2.11.1`（音频）与 `decord==0.6.0`（视频），都用
     `--no-deps --require-hashes` 安装；再核对镜像里的版本，并把镜像 Id 记在 `$MIMO_ROOT/run/image.json`。
@@ -138,8 +166,8 @@ bash scripts/wait_ready.sh       # 每 5 分钟打印一次最后一行日志；
 ```
 
 **时间**：一个配置第一次启动要编译全部图（每个 prefill chunk 大小、每个 decode 批大小各一张，加上 encoder 与投机的图，
-64 个 rank 并行），`1m` 约 **1.5 小时**，`8k` 约 1 小时 15 分钟。之后同一配置的启动从编译缓存加载，`1m` 约 1 小时、`8k`
-约 50–60 分钟，主要是把权重装到 64 个核上和 SGLang 的 warmup（实测见 [results/validation.md](results/validation.md) 第 1 节）。日志在 `$MIMO_ROOT/logs/serve-latest.log`；ready 指 SGLang
+64 个 rank 并行），`1m` 约 **53 分钟**，`8k` 约 51 分钟。之后同一配置的启动从编译缓存加载，约 50 分钟，
+主要是把权重装到 64 个核上和 SGLang 的 warmup（实测见 [results/bench_summary.md](results/bench_summary.md) 第 3 节）。日志在 `$MIMO_ROOT/logs/serve-latest.log`；ready 指 SGLang
 打印了 "The server is fired up and ready to roll!" 且 `/v1/models` 有响应。
 
 `scripts/serve.sh` 从 [config/serve_args.json](config/serve_args.json) 渲染启动命令（`--dry-run` 只打印）。`1m` profile、
@@ -272,7 +300,7 @@ bash scripts/run_bench.sh        # 1m：随机负载、30K / 940K needle 提示�
 
 | 情况 | 还剩什么 | 怎么做 |
 |---|---|---|
-| server 停止（`scripts/stop.sh`）或崩溃 | 全部 | 再运行 `bash scripts/serve.sh`；从缓存启动约 1 小时 |
+| server 停止（`scripts/stop.sh`）或崩溃 | 全部 | 再运行 `bash scripts/serve.sh`；从缓存启动约 50 分钟 |
 | 实例重启（reboot） | NVMe RAID 上的数据（未挂载）和根卷上的 Docker 镜像 | 重新组装并挂载 RAID，然后 `bash scripts/serve.sh` |
 | 实例停止再启动，或换了实例（例如 Capacity Block 结束） | 只有保留下来的根卷；实例存储已清空 | 重新组 RAID，重做第 1–3 步，包括下载和第一次编译 |
 | 换 profile 或投机选项 | 其他配置的缓存 | `bash scripts/stop.sh`，然后 `bash scripts/serve.sh --profile ... --spec ...`；新组合第一次启动要编译它的图 |
@@ -319,7 +347,7 @@ bash scripts/serve.sh --profile 8k                  # --spec mtp3 | mtp2 | mtp1 
 详见 [docs/limitations.md](docs/limitations.md)。
 
 - 只在上面列出的版本上验证过（容器内 Neuron SDK 2.33.0，主机 2.33.1）。
-- `1m`：KV 池 1,114,112 token（vLLM Neuron 部署为 1,234,784）；服务期每核 HBM 余量约 2.49 GiB，低于 2.5 GiB 预警线——
+- `1m`：KV 池 1,114,112 token（vLLM Neuron 部署为 1,234,784）；服务期每核 HBM 余量约 3.75 GiB（预警线 2.5 GiB）——
   不要增大 KV 池、并发或 encoder cache。
 - 带 penalties、`logit_bias`、`min_new_tokens`、结构化输出或受约束 `tool_choice` 的请求由 host 兜底服务，那一步整个 batch
   都要等。
@@ -329,7 +357,8 @@ bash scripts/serve.sh --profile 8k                  # --spec mtp3 | mtp2 | mtp1 
   SGLang 一样）。
 - 单个媒体在 `1m` 上最多 114,688 个 token（`8k` 8,192），一个 prefill chunk 里的媒体共享 encoder cache 预算；带音轨的
   视频返回 HTTP 400。
-- 第一次启动约 1.5 小时；权重与编译缓存在实例存储上。
+- `1m` 超过 2048 token 的提示上，投机与非投机输出的数值一致性没有冻结的检查判据（该检查只用 8k 短提示做过）。
+- 第一次启动约 53 分钟；权重与编译缓存在实例存储上。
 
 ## 故障排查
 
@@ -349,6 +378,9 @@ bash scripts/serve.sh --profile 8k                  # --spec mtp3 | mtp2 | mtp1 
 - **`/v1/responses` 返回 404**：用了基础镜像，而不是 `scripts/build_image.sh` 构建的镜像。
 - **HTTP 400，消息含 `encoder cache limit`**：单个媒体或一个 chunk 里的媒体太大；减少媒体、缩小媒体，或在媒体之间加文本。
 - **只有思考、没有回答**：调大 `max_tokens` 或关闭思考。
+- **根盘几小时内被内核 OOM 报告写满**（`/var/log/kern.log`、`/var/log/syslog`）：某个带内存上限的进程从 sshd 继承了
+  `oom_score_adj -1000`，cgroup 内没有可杀的进程。先结束这个 cgroup
+  （[详情](docs/troubleshooting.md#12-根盘被-varlogkernlog-与-varlogsyslog-写满)）。
 - **重启后 `/mnt/nvme` 是空的**：重新组装 RAID（实例停止再启动后数据已经没有了）。
 
 ## repo 结构
@@ -381,19 +413,18 @@ Apache-2.0，见 [LICENSE](LICENSE)。模型权重由小米以 MIT 许可证发�
 
 ## 后续性能优化方向（stay tuned）
 
-这个版本的目标是完整、可用的部署，实测数字见 [results/](results/)。后续版本做性能优化。下面是候选方向，不附预估数字：每一项
-都先实测并核对精度，再决定是否保留。
+本版本的实测数字见 [results/](results/)。与 vLLM Neuron 部署仍有差距的主要是长提示 prefill、并发 4 与 131K 上下文的
+TPOT，以及冷启动。下面是候选方向，按预期收益与设备时间之比排序；每一项都先实测并核对精度，再决定是否保留。
 
-- **MoE decode 只读被选中的专家**：decode batch 小时，专家 kernel 只处理至少被一行选中的本地专家，不再遍历全部本地专家。
-- **FP8 prefill block GEMM kernel**：给 prefill 图中 FP8 块缩放的线性层写 NKI kernel。
-- **decode attention 读 KV 的方式**：一次 kernel 调用处理多少行，长上下文怎样分段。
-- **prefill bucket、decode 批档位与 prefill 序列并行**：按 profile 调整 prefill chunk 的 bucket 与 decode 批大小档位（少编译
-  一些图）；prefill 的 norm、残差与路由按 rank 切分计算。
-- **专家放置**：按负载放置专家，并为 prefill 复制热专家，代替按 rank 固定连续切分。
-- **常规算子融合**：RMSNorm + FP8 激活量化 + GEMM；残差加和 + norm；router（打分、bias、top-8、归一化）合成一个 kernel；
-  RoPE 与 KV cache 写入并进 attention kernel。
-- **冷启动编译并发**：提高第一次启动时编译图的并行度，让新配置更快 ready。
-- **OpenAI 兼容层的短提示开销**：找出并减少文本请求经 OpenAI 兼容 API 时、相比 token id 请求多出的首 token 前耗时。
+- **短 chunk 的 KV 写入**：长 chunk 用的 `index_put` 写法扩展到不足 4096 行的 chunk。前提是先查清：所有 chunk 都改用
+  `index_put` 时，投机与无投机 greedy 输出一致性的检查结果为什么变了。
+- **prefill 的 collective 与 DP attention**：collective 在一个 prefill chunk 里占很大比例。
+- **FP8 prefill qkv kernel 及其相邻算子**：kernel 已作为可选开关提供；与相邻算子融合并确认精度后才进默认。
+- **并发 4 与长上下文的 decode**：先对这一步做 profile，再处理占比最大的部分。
+- **常规算子融合**：BF16 舍入步骤；RMSNorm + FP8 激活量化 + GEMM；残差加和 + norm；router 合成一个 kernel；RoPE 与 KV 写入
+  并进 attention kernel。
+- **专家放置**：按负载放置专家，并为 prefill 复制热专家。
+- **冷启动**：提高第一次启动时编译图的并行度。
 - **megakernel**（整层或整步融合）：评估中。
 
 Stay tuned.

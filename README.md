@@ -12,8 +12,8 @@ Neuron container image (pinned by digest) plus three PyPI packages; the original
 Flow: launch the instance → pull the image, patch sglang-neuron, build the serving image → download the weights →
 start the server → send requests → test → benchmark.
 
-This release is about a working, complete deployment; performance work comes next
-([last section](#performance-roadmap-stay-tuned)).
+This release adds a first round of performance work ([Performance](#performance)); further directions are in the
+[last section](#performance-roadmap-stay-tuned).
 
 ## Contents
 
@@ -54,6 +54,37 @@ What the default configuration (`1m` profile, MTP k=3) provides:
 
 Measured results of this release (benchmark, start times, HBM, host memory): [results/](results/).
 
+### Performance
+
+`1m` profile, MTP k=3, one trn2.48xlarge; random token ids (the worst case for speculative decoding), median of 3.
+The last two columns divide this deployment's number by the vLLM Neuron deployment's on the same workload (below 1 is
+faster here). Full table and method: [results/bench_summary.md](results/bench_summary.md).
+
+| Input / output, concurrency | TTFT | TPOT | Output tok/s | TTFT vs vLLM | TPOT vs vLLM |
+|---|--:|--:|--:|--:|--:|
+| 512 / 128, c1 | 280 ms | 13.1 ms | 65.5 | 1.34 | 0.88 |
+| 512 / 128, c4 | 478 ms | 33.5 ms | 102.5 | 1.34 | 1.22 |
+| 8,192 / 512, c1 | 1,407 ms | 10.7 ms | 74.4 | 1.61 | 0.93 |
+| 8,192 / 512, c4 | 3,443 ms | 23.8 ms | 130.1 | 2.15 | 0.97 |
+| 32,768 / 256, c1 | 5,435 ms | 14.6 ms | 27.9 | 1.48 | 0.86 |
+| 131,072 / 128, c1 | 22,780 ms | 23.4 ms | 5.0 | 1.45 | 1.42 |
+| 30K needle prompt, first request | 5.26 s | — | — | 1.63 | — |
+| 940K needle prompt, first request | 205.7 s | — | — | 1.38 | — |
+
+### Optimizations in this release
+
+Each one is kept only after passing the same accuracy checks as the rest of the model. Numbers compare with the
+previous release of this repository.
+
+- **Long-prompt prefill**: sequence parallelism over the attention TP, and the KV pages of the 4096 / 8192-token chunks
+  written with `index_put`. TTFT of 8K–131K prompts is 2.4–2.9 times lower (32K: 15.7 → 5.4 s); the 940K needle's first
+  request went from 505 to 206 s.
+- **Short prompts**: the prefill writes whole KV pages, which removes the slow path of padded chunks. Natural-text TTFT
+  1.42 → 0.25 s, image / video / audio TTFT about 1.25 → 0.3 s.
+- **Decode**: a step of at most 4 rows runs only the local experts its rows selected (TPOT at concurrency 1: 17.6 →
+  13.1 ms).
+- **Startup**: the warm-up queues the graph compiles first; first start `1m` 5,560 → 3,170 s, `8k` 4,475 → 3,050 s.
+
 ## Prerequisites
 
 **Instance**
@@ -84,7 +115,7 @@ The DLAMI provides the Neuron driver, `neuron-ls` / `neuron-monitor` and Docker.
 > |---|---|
 > | Base container image | `public.ecr.aws/neuron/pytorch-inference-sglang-neuron` at the digest in [sources.lock.json](sources.lock.json) (tag `v0.1.0-neuron-py314-sdk-2.33.0-ubuntu26.04`) |
 > | SGLang | 43881a7 (in the image, unmodified) |
-> | sglang-neuron | `4e24326` + the 4 patches in this repository (tree `995208da`) |
+> | sglang-neuron | `4e24326` + the 4 patches in this repository (tree `283aae02`) |
 > | Neuron SDK in the container | 2.33.0 |
 > | Host | DLAMI Neuron SDK 2.33.1, Ubuntu 24.04, Neuron driver 2.31.8 |
 >
@@ -122,7 +153,7 @@ bash scripts/setup.sh           # pull the base image, clone + patch sglang-neur
   - `pull_image.sh` pulls the base image by its digest (about 41 GB) and checks the digest;
   - `setup_source.sh` clones sgl-project/sglang-neuron, checks out `4e24326`, checks every patch against its sha256
     in [sources.lock.json](sources.lock.json), applies the 4 patches with `git am` and requires the resulting tree
-    to be `995208da539cb1e3f013139fda80b6b564e759a9`;
+    to be `283aae025ef454b72d21c523eddb34e415715dc1`;
   - `build_image.sh` builds `mimo-sglang-neuron:openai-2.8.0-mm` from [docker/Dockerfile](docker/Dockerfile): the base
     image plus `openai==2.8.0` (needed for `/v1/responses`), `torchaudio==2.11.1` (audio) and `decord==0.6.0` (video),
     each installed with `--no-deps --require-hashes`; it then checks the versions inside the image and records the
@@ -151,10 +182,10 @@ bash scripts/wait_ready.sh       # prints the last log line every 5 minutes; end
 ```
 
 **Time**: the first start of a configuration compiles every graph (one per prefill chunk size and decode batch size,
-plus the encoders and the speculative graphs, on 64 ranks in parallel): about **1.5 hours** for `1m` and about 1 hour
-15 minutes for `8k`. Later starts of the same configuration load the graphs from the compile cache and take about 1 hour
-(`1m`) or 50-60 minutes (`8k`): loading the weights onto 64 cores and SGLang's warm-up take most of it (measured: section 1 of
-[results/validation.md](results/validation.md)). The log is
+plus the encoders and the speculative graphs, on 64 ranks in parallel): about **53 minutes** for `1m` and about 51 minutes
+for `8k`. Later starts of the same configuration load the graphs from the compile cache and take about 50 minutes:
+loading the weights onto 64 cores and SGLang's warm-up take most of it (measured: section 3 of
+[results/bench_summary.md](results/bench_summary.md)). The log is
 `$MIMO_ROOT/logs/serve-latest.log`; ready means SGLang printed "The server is fired up and ready to roll!" and
 `/v1/models` answers.
 
@@ -295,7 +326,7 @@ Results of this release: [results/](results/).
 
 | Situation | What is left | What to do |
 |---|---|---|
-| server stopped (`scripts/stop.sh`) or crashed | everything | `bash scripts/serve.sh` again; ready in about 1 hour from the cache |
+| server stopped (`scripts/stop.sh`) or crashed | everything | `bash scripts/serve.sh` again; ready in about 50 minutes from the cache |
 | instance rebooted | data on the NVMe RAID (not mounted) and the Docker images on the root volume | re-assemble and mount the RAID, then `bash scripts/serve.sh` |
 | instance stopped and started, or replaced (for example at the end of a Capacity Block) | the root volume only if it is kept; instance storage is erased | repeat the RAID setup and Steps 1-3, including the download and the first compile |
 | another profile or speculative option | the other configurations' caches | `bash scripts/stop.sh`, then `bash scripts/serve.sh --profile ... --spec ...`; the first start of a new combination compiles its graphs |
@@ -322,6 +353,10 @@ configuration compile again on its next start); directories of an older tree are
 bash scripts/serve.sh --profile 8k                  # --spec mtp3 | mtp2 | mtp1 | dflash | off
 ```
 
+Optional performance settings (off by default; each compiles different graphs; measure before relying on them): a
+4096-token prefill chunk on `8k`, and an FP8 qkv NKI kernel for prefill. Their measured gains and costs are in
+[docs/configuration.md](docs/configuration.md).
+
 Use `--spec off` for evaluations, regression tests or data generation that need bit-exact greedy output. Each new
 (profile, option) compiles its own graphs on its first start. Details: [docs/configuration.md](docs/configuration.md),
 [docs/speculative-decoding.md](docs/speculative-decoding.md).
@@ -347,7 +382,9 @@ Details: [docs/limitations.md](docs/limitations.md).
 
 - Validated only on the versions above (Neuron SDK 2.33.0 in the container, 2.33.1 on the host).
 - `1m`: KV pool of 1,114,112 tokens (the vLLM Neuron deployment has 1,234,784); per-core HBM headroom while serving
-  about 2.49 GiB, below the 2.5 GiB warning line — do not raise the KV pool, the concurrency or the encoder cache.
+  about 3.75 GiB (2.5 GiB is the warning line) — do not raise the KV pool, the concurrency or the encoder cache.
+- `1m`, prompts above 2048 tokens: there is no frozen check that speculative and non-speculative output agree
+  numerically (that check used short `8k` prompts).
 - Requests with penalties, `logit_bias`, `min_new_tokens`, structured output or a constrained `tool_choice` are served
   through a host fallback that makes the whole batch wait for that step.
 - top-k / top-p work within the top 256 tokens; `top_k` > 256, more than 20 top logprobs, `token_ids_logprob`, beam
@@ -356,7 +393,7 @@ Details: [docs/limitations.md](docs/limitations.md).
   plain cold run (as with GPU SGLang without deterministic mode).
 - One media item can have at most 114,688 tokens on `1m` (8,192 on `8k`), and the media in one prefill chunk share an
   encoder-cache budget; videos with an audio track return HTTP 400.
-- First start about 1.5 hours; weights and compile cache live on instance storage.
+- First start about 53 minutes; weights and compile cache live on instance storage.
 
 ## Troubleshooting
 
@@ -380,6 +417,9 @@ More cases: [docs/troubleshooting.md](docs/troubleshooting.md).
 - **HTTP 400 with `encoder cache limit`**: a media item, or the media in one chunk, are too large; send fewer or
   smaller items, or put text between them.
 - **Only reasoning, no answer**: raise `max_tokens` or turn thinking off.
+- **The root disk fills up within hours with kernel OOM reports** (`/var/log/kern.log`, `/var/log/syslog`): a
+  memory-capped process inherited `oom_score_adj -1000` from sshd and nothing in its cgroup can be killed. Kill that
+  cgroup first ([details](docs/troubleshooting.md#12-根盘被-varlogkernlog-与-varlogsyslog-写满)).
 - **`/mnt/nvme` empty after reboot**: re-assemble the RAID (after stop / start the data is gone).
 
 ## Repository layout
@@ -413,26 +453,22 @@ sources are listed in [NOTICE](NOTICE).
 
 ## Performance roadmap (stay tuned)
 
-This release targets a complete, working deployment; its measured numbers are in [results/](results/). The next
-releases work on speed. The directions below are candidates, listed without estimates: each one is measured and
-checked for accuracy before it is kept.
+The measured numbers of this release are in [results/](results/). The gaps to the vLLM Neuron deployment that remain
+are mostly the prefill of long prompts, TPOT at concurrency 4 and at 131K context, and the cold start. The directions
+below are candidates, ordered by expected gain per device hour; each one is measured and checked for accuracy before
+it is kept.
 
-- **MoE decode reads only the selected experts**: for small decode batches, run the expert kernel over the local
-  experts that at least one row selected instead of over all local experts.
-- **FP8 prefill block-GEMM kernel**: an NKI kernel for the FP8 block-scaled linear layers of the prefill graphs.
-- **How decode attention reads the KV cache**: how many rows one kernel call serves and how a long context is split
-  into segments.
-- **Prefill buckets, decode batch sizes and prefill sequence parallelism**: fewer or different prefill chunk buckets
-  and decode batch-size buckets per profile (fewer graphs to compile), and the prefill's norms, residuals and routing
-  split over the ranks.
-- **Expert placement**: place the experts by load, and replicate hot experts for prefill, instead of a fixed
-  contiguous split over the ranks.
-- **Common operator fusion**: RMSNorm + FP8 activation quantization + GEMM; residual add + norm; the router (scores,
-  bias, top-8, normalization) as one kernel; RoPE and the KV-cache write inside the attention kernel.
-- **Cold-start compile concurrency**: compile the graphs of a first start with more parallelism, so a new
-  configuration is ready sooner.
-- **Short-prompt overhead in the OpenAI-compatible layer**: find and cut the extra time before the first token that
-  text requests through the OpenAI-compatible API take compared with token-id requests.
+- **KV write of short chunks**: the `index_put` write used on long chunks, for chunks below 4096 rows too. First find
+  out why switching every chunk to `index_put` changed the result of the check that speculative and non-speculative
+  greedy output agree.
+- **Prefill collectives and data-parallel attention**: the collectives are a large share of a prefill chunk.
+- **FP8 prefill qkv kernel and the operators around it**: the kernel exists as an optional setting; fuse it with its
+  neighbours and keep accuracy before it becomes the default.
+- **Decode at concurrency 4 and long context**: profile the step first, then fix the largest part.
+- **Common operator fusion**: the BF16 rounding steps, RMSNorm + FP8 activation quantization + GEMM, residual add +
+  norm, the router as one kernel, RoPE and the KV write inside the attention kernel.
+- **Expert placement**: place the experts by load and replicate hot experts for prefill.
+- **Cold start**: compile the graphs of a first start with more parallelism.
 - **Megakernel** (whole-layer or whole-step fusion): under evaluation.
 
 Stay tuned.

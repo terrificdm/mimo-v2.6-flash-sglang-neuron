@@ -5,10 +5,14 @@
 不在本版本范围内的功能，以及数值上不逐位一致的地方。每一项写明现象、原因和可以怎么做。
 
 文中的实测数字都取自 [results/validation.md](../results/validation.md)，那里写明测量条件、负载与每个数字的来源。来源分两类，都在
-本 release 的代码 sglang-neuron tree 995208da 与 `docker/Dockerfile` 同一指令构建的镜像上测得：本 release 的验证运行（发布前
+上一版代码与 `docker/Dockerfile` 同一指令构建的镜像上测得：本 release 的验证运行（发布前
 整体重跑门槛项目）；此前在同一代码与镜像上的运行（验证运行没有重复其中已覆盖的项目）。没有在这份代码上测量过的代价或
 数值，文中只写现象与原因，并注明"本 release 未在这份代码上测量，后续版本补测"。
 benchmark 见 [results/bench_summary.md](../results/bench_summary.md)。
+
+本版本在上一版基础上做了性能优化。性能数字（benchmark、启动时长、第 6 节）是在当前版本的代码上重测的（发布的 patch 与测量时的代码
+只差注释和测试结果字段里的字符串，编译出的设备程序相同）；本文中其余标注"验证运行"的数字是在上一版上测得的，功能、精度与
+HBM 门槛在当前版本上按同样的判据复核通过。
 
 ## 1. `1m` profile 的容量与 HBM 余量
 
@@ -24,7 +28,9 @@ benchmark 见 [results/bench_summary.md](../results/bench_summary.md)。
 
 - 判断标准：每核 2.5 GiB 是预警线，不是通过标准。真正的要求是服务期间不出现 ENOMEM、dmem_alloc 失败、NRT_TIMEOUT、
   collective 超时或卡死。
-- `1m` 服务期稳态每核最低约 **2.49 GiB**：同一长时负载（三段负载，约 2 小时 48 分钟）测了两次，本 release 的验证运行
+- 当前版本 `1m`（MTP k = 3）长时负载与 benchmark 会话的服务期每核最小可用为 3.75–3.79 GiB（prefill 改动后程序内存减少）；
+  无投机配置的三档滑窗比例长时负载为 3.46–3.80 GiB。下面的判定经过记录上一版的读数。
+- 上一版 `1m` 服务期稳态每核最低约 **2.49 GiB**：同一长时负载（三段负载，约 2 小时 48 分钟）测了两次，本 release 的验证运行
   2.4979 GiB（64 个核中 1 个低于 2.5 GiB），此前在同一代码上 2.4924 GiB（64 个核中 2 个低于 2.5 GiB）。两次期间日志里
   上述四类错误都是 0，没有卡死（[results/validation.md](../results/validation.md) 第 2 节）。普通会话的服务期最小：冷启动会话 2.6173 GiB，benchmark 会话
   2.5408–2.5805 GiB（第 1 节）。
@@ -69,8 +75,9 @@ benchmark 见 [results/bench_summary.md](../results/bench_summary.md)。
 
 - DFlash：`1m` 下 DFlash 的 KV 每核约 2.9 GiB，超过余量，没有验证。
 - MTP k = 1、2：没有在 `1m` 上验证（`8k` 提供；验证运行在 `8k` 上带多模态从空缓存启动了 k = 1、2，[results/validation.md](../results/validation.md) 第 1、3 节）。
-- `1m` 无投机（`--spec off`）提供。验证运行做了它带多模态的空缓存启动（ready 5194 s，服务期每核最小 4.1454 GiB）与
-  功能冒烟（smoke、API smoke 22/22、测试媒体问答 8/8）；精度、长上下文与长时负载的验证只在 `1m` 的 MTP k = 3 上做
+- `1m` 无投机（`--spec off`）提供。当前版本带多模态的空缓存启动 3024 s（从启动 server 容器到 ready，[configuration.md](configuration.md)
+  第 5 节）。验证运行（上一版）做了它带多模态的空缓存启动（ready 5194 s，服务期每核最小 4.1454 GiB）与功能冒烟
+  （smoke、API smoke 22/22、测试媒体问答 8/8）；精度、长上下文与长时负载的验证只在 `1m` 的 MTP k = 3 上做
   （[results/validation.md](../results/validation.md) 第 1、3 节）。
 
 ## 2. 多模态
@@ -185,6 +192,10 @@ GPU 上的 SGLang 不开 deterministic 模式时同样不保证下面几项；�
 - **FP8**：权重为 FP8（块缩放的线性层；专家由 checkpoint 的 MXFP4 无损转成 FP8），激活按块动态量化为 FP8，KV 为 BF16，
   与官方 H100 部署的精度方案相同。验证运行的全深度比较：设备对 FP32 参考的误差是 GPU 算法 CPU 仿真误差的 q95 1.0684、
   q99 1.0243 倍；FP8 对 BF16 权重的 GSM8K 1,319 题配对差 +0.0023、MMLU-Pro +0.014（[results/validation.md](../results/validation.md) 第 4 节）。
+- **KV 池第 0 页**：prefill 的填充行把 K / V 写进第 0 页（不分配给任何请求的保留页）。设备上同一次写入有两组以上填充行时，
+  第 0 页本身的内容不可重复（个别槽位是不同组的字节拼起来的）。第 0 页在 attention 中只出现在被屏蔽的位置，所以不影响
+  输出（插件的设备测试 `tests/mimo_v2/device/test_kv_page0_masked.py` 检查第 0 页换成不同的有限值时输出逐位相同）；它的确定性
+  只靠这层屏蔽保证。
 
 ## 5. 投机解码的其他限制
 
@@ -196,20 +207,27 @@ GPU 上的 SGLang 不开 deterministic 模式时同样不保证下面几项；�
   此前在同一代码上实测：DFlash 1.146 倍，MTP k = 3 1.356 倍（[results/validation.md](../results/validation.md) 第 7 节）；验证运行中 `8k` DFlash + 多模态的 c = 1
   自然文本输出 34.897 tok/s（第 3 节）。默认用 MTP k = 3。
 - 并发达到 17 及以上时暂停起草（与 vLLM 版 `spec_disable_by_batch_size 17` 相同）。
+- `1m` 长提示（超过 2048 token，prefill 走序列并行与整页 KV 写入）上，投机与非投机输出的数值一致性**没有冻结的检查判据**：
+  这项检查只用 8k 配置的短提示做过。长提示上的精度由全深度数值比较、前缀缓存与 needle 检索覆盖。
+- `1m` 长提示 prefill 的整页 KV 写入（序列并行路径）有两个程序：4096 token chunk 的程序在全深度数值比较中（一条 2104 token
+  的提示走这个程序）与改动前的写法逐位相同；8192 token chunk 的程序**只有功能性覆盖**（约 1M token 的 needle 检索与 30K / 940K
+  needle 负载结果正确；8K–100K token 提示在并发 1–8 下的滑窗池负载请求全部成功），没有逐层的数值比较。
 
 ## 6. 性能
 
-本版本只要求能部署、功能可用，性能优化在后续版本（[README](../README.zh-CN.md) 末尾）。已知的性能差距：
+与 vLLM Neuron 部署同口径的 benchmark（[results/bench_summary.md](../results/bench_summary.md) 第 4 节）中，已知的差距：
 
-- 与 vLLM Neuron 部署同口径的 benchmark（[results/bench_summary.md](../results/bench_summary.md) 第 4 节）：8K 以上提示的
-  TTFT 是 vLLM 版的 4.07–5.24 倍（W3–W6），30K 与 940K needle 提示的首次 TTFT 是 6.29 / 3.40 倍；decode TPOT 是
-  1.10–1.62 倍；直接发送 token id 的短提示 TTFT 368.4 ms（vLLM 208.7 ms），文本、图像、视频、音频请求的 TTFT 约
-  1.2–1.5 s（vLLM 0.22–0.29 s），原因还没有定位。
-- FP8 prefill：2048 token 的 prefill TTFT 是 BF16 权重同一配置的约 1.52 倍（验证运行 975.5 对 642.0 ms，[results/validation.md](../results/validation.md) 第 6 节）。
+- 长提示的首 token：8K 以上提示的 TTFT 是 vLLM 版的 1.45–2.15 倍（W3–W6），30K 与 940K needle 提示的首次 TTFT 是
+  1.63 / 1.38 倍。
+- 短提示 TTFT（W1 / W2）1.34 倍；多模态 1.24–1.36 倍。
+- decode：单并发 TPOT 已不高于 vLLM 版（0.86–0.93 倍）；并发 4（W2）与 131K 上下文（W6）的 TPOT 是 1.22 / 1.42 倍。
+- FP8 prefill：上一版实测 2048 token 的 prefill TTFT 是 BF16 权重同一配置的约 1.52 倍（975.5 对 642.0 ms，
+  [results/validation.md](../results/validation.md) 第 6 节）。
 - DFlash 吞吐（第 5 节）；host 兜底请求的混合负载代价与结构化输出进入阻塞（第 3.3 节，未在这份代码上测量）。
-- 冷启动：第一次启动要编译全部图，`1m` 约 1.5 小时（验证运行 5560 s；vLLM 版 1,853 s）、`8k` 约 1 小时 15 分钟
-  （4475 s）；命中编译缓存的启动 `1m` 约 1 小时、`8k` 约 50–60 分钟（[configuration.md](configuration.md) 第 5 节，
-  [results/validation.md](../results/validation.md) 第 1 节）。
+- 冷启动：第一次启动要编译全部图，`1m` 约 53 分钟（3170 s；vLLM 版 1,853 s）、`8k` 约 51 分钟（3050 s）；
+  见 [configuration.md](configuration.md) 第 5 节。
+- `8k` 的 prefill chunk 默认是 2048 token；`--chunked-prefill-size` 改为 4096 是可选参数，不是默认，打开前请自行测量（收益与代价见
+  [configuration.md](configuration.md) 第 2 节"可选的性能参数（默认关闭）"）。
 - 一次调用超过 64 行的 decode attention 拆成多次调用（只影响 DFlash 16 条并发的 verify 图）。
 
 ## 7. 不在本版本范围内的功能
@@ -240,7 +258,10 @@ GPU 上的 SGLang 不开 deterministic 模式时同样不保证下面几项；�
 smoke_test → api_tests → stop。演练的限制：
 
 - 演练与开发用的是同一台实例：官方基础镜像的层本地已有（按 digest 拉取时只做了校验），没有在全新实例上从零拉取。
-- 演练时本 repo 还没有公开，repo 通过同一内容的 git bundle 取得，代替 README 第 1 步的 `git clone`。
+- 演练时这一版还没有推送到 GitHub，repo 是同一内容的本地副本（复制到演练目录，检出同一 commit，工作区干净），代替 README
+  第 1 步的 `git clone`。
+- 权重目录：`HF_HOME` 指向此前一次演练用过的目录（不在新目录里）；`scripts/download_weights.sh` 在其中按固定 revision 重新获取
+  154 个文件，并逐个核对大小与 sha256。
 - `scripts/check_host.sh` 在设备与主机内存空闲时运行一次（它要求 16 个空闲设备与 1.5 TB 可用内存）。
-- 每次启动 server 之前先做了一次主机内存规整（[troubleshooting.md](troubleshooting.md) 第 10 节的做法），所以演练没有
-  遇到那一节的故障（NRT 初始化失败、内核日志 page allocation failure）。
+- 启动 server 之前没有另做主机内存规整（[troubleshooting.md](troubleshooting.md) 第 10 节的做法）；演练中没有遇到那一节的
+  故障（NRT 初始化失败、内核日志 page allocation failure）。

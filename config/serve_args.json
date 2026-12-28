@@ -2,7 +2,7 @@
  "description": "Launch configurations of MiMo-V2.6-Flash-MOPD on one trn2.48xlarge with SGLang 43881a7 (in the base image) and the patched sglang-neuron plugin. scripts/serve.sh renders one profile and one speculative option into the full command (scripts/render_serve_args.py): launch + common_args + profiles.<p>.args + the option's args + tail_args; the environment is env, then profiles.<p>.env (a null value removes the variable), then cache_env. ${HF_SNAPSHOT} = the checkpoint directory, ${CACHE_DIR} = the compile-cache directory of the configuration (both as the container sees them). Every graph-affecting value here changes the compiled graphs: a changed value means a cold compile and new HBM measurements (docs/configuration.md).",
  "schema": 1,
  "validated": {
-  "plugin": "sgl-project/sglang-neuron 4e2432622bfab2c6663d12286a6813ef1a40bfe6 + patches/sglang-neuron/0001-0004, tree 995208da539cb1e3f013139fda80b6b564e759a9",
+  "plugin": "sgl-project/sglang-neuron 4e2432622bfab2c6663d12286a6813ef1a40bfe6 + patches/sglang-neuron/0001-0004, tree 283aae025ef454b72d21c523eddb34e415715dc1",
   "sglang": "43881a7 (in the base image)"
  },
  "image": {
@@ -47,7 +47,7 @@
  ],
  "profiles": {
   "1m": {
-   "description": "Default: 1M context; text, image, video (without an audio track) and audio in the same server; prefix caching (hybrid SWA radix); up to 8 running requests; MTP k=3 (overlap schedule); device sampler topk_topp; top logprobs <= 20; prompt logprobs. KV pool 1,114,112 tokens: while one 1M-token request is resident, the other requests share about 65,536 tokens. Sliding-window pool 38,912 tokens (--swa-full-tokens-ratio 0.035), 1.57 times the 24,768-token demand of 8 requests with MTP and radix checkpoints. The per-core HBM headroom while serving is about 2.49 GiB, below the 2.5 GiB warning line (docs/limitations.md); do not raise --max-total-tokens, --swa-full-tokens-ratio, the encoder cache or the concurrency.",
+   "description": "Default: 1M context; text, image, video (without an audio track) and audio in the same server; prefix caching (hybrid SWA radix); up to 8 running requests; MTP k=3 (overlap schedule); device sampler topk_topp; top logprobs <= 20; prompt logprobs. KV pool 1,114,112 tokens: while one 1M-token request is resident, the other requests share about 65,536 tokens. Sliding-window pool 38,912 tokens (--swa-full-tokens-ratio 0.035), 1.57 times the 24,768-token demand of 8 requests with MTP and radix checkpoints. The per-core HBM headroom while serving is about 3.75 GiB; 2.5 GiB is the warning line (docs/limitations.md); do not raise --max-total-tokens, --swa-full-tokens-ratio, the encoder cache or the concurrency.",
    "args": [
     "--context-length",
     "1048576",
@@ -87,7 +87,7 @@
      },
      "off": {
       "args": [],
-      "note": "Offered but not measured in this release's validation runs (the MTP k=3 option is)."
+      "note": "Offered. This release measured its empty-cache start with multimodal input (3024 s, docs/configuration.md section 5). The functional smoke tests (smoke, API smoke 22/22, test-media Q&A 8/8) were run on the previous version; accuracy, long-context and long-running load are validated only with the MTP k=3 option (docs/limitations.md section 1.5)."
      }
     },
     "not_offered": {

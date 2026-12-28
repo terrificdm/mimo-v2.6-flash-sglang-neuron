@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Corry K <blueblau@163.com>
-Date: Sat, 12 Dec 2026 12:00:00 +0000
+Date: Sun, 27 Dec 2026 12:00:00 +0000
 Subject: [PATCH 1/4] sglang-neuron framework changes for MiMo-V2.6-Flash
 
 Changes to existing sglang-neuron modules (and six new modules) that the
@@ -16,6 +16,8 @@ MiMo-V2 model needs:
 - graph runner and async execution: optional graph outputs (device-only
   outputs handed over without a readback, readback outputs such as prompt
   logprobs) and the sinks of the numerical-test records
+- startup: the warm-up queues the graph compiles first and traces each shape
+  once; the sliding-window pool check counts the speculative draft tokens
 - device sampler: per-request host fallback for penalties, min_new_tokens,
   logit_bias and grammars (sglang_neuron/host_fallback.py), and prompt
   (input-token) logprobs computed by the prefill graph
@@ -33,26 +35,27 @@ The four patches of this directory are applied together, in order; only
 the tree after the last one is the tested state.
 ---
  docs/design/runtime.md                        |   8 +-
- docs/guides/reference-configuration.md        |  13 +
- sglang_neuron/env_registry.py                 |  23 ++
+ docs/guides/reference-configuration.md        |  15 ++
+ sglang_neuron/backend/envs.py                 |   4 +
+ sglang_neuron/env_registry.py                 |  28 ++
  sglang_neuron/general_plugin.py               |  92 ++++++-
- sglang_neuron/host_fallback.py                | 240 ++++++++++++++++++
+ sglang_neuron/host_fallback.py                | 240 +++++++++++++++++
  sglang_neuron/layers/linear.py                |   5 +
  sglang_neuron/managers/prompt_logprobs.py     |  93 +++++++
- sglang_neuron/mem_cache/hybrid_swa.py         |   7 +-
- sglang_neuron/mem_cache/memory_pool.py        |  86 ++++++-
+ sglang_neuron/mem_cache/hybrid_swa.py         |  41 ++-
+ sglang_neuron/mem_cache/memory_pool.py        |  86 +++++-
  .../model_executor/async_execution.py         | 155 ++++++++++-
- sglang_neuron/model_executor/graph_runner.py  | 141 +++++++++-
+ sglang_neuron/model_executor/graph_runner.py  | 248 +++++++++++++++++-
  sglang_neuron/models/catalog.py               |  14 +
  sglang_neuron/platform.py                     |  34 ++-
  sglang_neuron/quant.py                        |  18 +-
  sglang_neuron/sampling.py                     |  23 +-
  .../sglang_patches/mimo_v2_fused_qkv_tp.py    |  62 +++++
- .../sglang_patches/mimo_v2_multimodal.py      | 131 ++++++++++
+ .../sglang_patches/mimo_v2_multimodal.py      | 131 +++++++++
  .../sglang_patches/quantization_registry.py   |  12 +-
  .../sglang_patches/retract_logprob_start.py   |  59 +++++
  .../sglang_patches/spec_overlap_schedule.py   |  47 ++++
- 20 files changed, 1213 insertions(+), 50 deletions(-)
+ 21 files changed, 1359 insertions(+), 56 deletions(-)
  create mode 100644 sglang_neuron/host_fallback.py
  create mode 100644 sglang_neuron/managers/prompt_logprobs.py
  create mode 100644 sglang_neuron/sglang_patches/mimo_v2_fused_qkv_tp.py
@@ -83,10 +86,15 @@ index e5bc7f3..42774b6 100644
  - on Qwen3.5, a sampled request (other than temperature 0 or `top_k` 1) and `return_logprob`: its kernels sample
    greedily and return no logprobs;
 diff --git a/docs/guides/reference-configuration.md b/docs/guides/reference-configuration.md
-index e0bf7dd..acdb7f0 100644
+index e0bf7dd..c7b561d 100644
 --- a/docs/guides/reference-configuration.md
 +++ b/docs/guides/reference-configuration.md
-@@ -61,6 +61,19 @@ naming the variable.
+@@ -1,3 +1,4 @@
++<!-- The SGLANG_NEURON_PRECOMPILE entry comes from sgl-project/sglang-neuron pull request #11 (head 098a6339bbba), Apache-2.0. -->
+ # Configuration reference
+ 
+ A launch configures the runtime with SGLang's own flags. The runtime adds a few environment variables for settings that
+@@ -61,6 +62,19 @@ naming the variable.
  | `SGLANG_NEURON_HOST_TRACE_RANKS` | every rank | A comma list of the TP ranks the host trace records. |
  | `SGLANG_NEURON_HOST_TRACE_SPANS` | unset | A comma list of dotted function or method names the host trace times as rows of their own, each named by its last two components ([Profiling](profiling.md#the-host-trace)). |
  | `SGLANG_NEURON_WEIGHT_HASH_DIR` | unset | A directory; after loading, each rank writes the md5 of every parameter and buffer of each of its graphs to `weights_rank<r>_<phase>.txt` there (`weights_rankdp<d>_tp<r>_<phase>.txt` for each replica of a plain `--dp-size` server, `weights_rankpp<s>_tp<r>_<phase>.txt` for each pipeline stage), one sorted line per tensor, to find the tensors that differ between ranks or launches. It copies every weight to the host, which slows the start-up. |
@@ -106,11 +114,54 @@ index e0bf7dd..acdb7f0 100644
  | `SGLANG_NEURON_PP_BOUNDARY_DUMP_DIR` | unset | A directory; under `--pp-size` above 1, every rank that sends over the PP seam writes its first `SGLANG_NEURON_PP_BOUNDARY_DUMP_STEPS` (4 when unset) boundary sends there, one `s<pp rank>_r<tp rank>_send<n>.pt` each, to compare a stage's boundary with a reference run's ([Pipeline parallelism](../design/pipeline-parallelism.md#configuration)). A count that is not a non-negative integer is refused. |
  | `SGLANG_NEURON_PP_BOUNDARY_DUMP_STEPS` | `4` | How many sends each rank writes under `SGLANG_NEURON_PP_BOUNDARY_DUMP_DIR`. |
  | `SGLANG_NEURON_REQUIRE_NKI_KERNELS` | unset | SGLang Diffusion (FLUX.1-dev): `1` makes an NKI kernel gate that takes its torch fallback raise ([FLUX.1-dev](../model-recipes/flux1-dev.md)). |
+@@ -89,6 +103,7 @@ naming the variable.
+ | `SGLANG_NEURON_PP_PREFILL_INFLIGHT_WAIT_PASSES` | `1000000` | On a pipelined PD prefill: a request whose prompt starts with the whole prompt of a request that waits for its release waits for that release, when the release inserts more of that prompt into the prefix cache than the cache holds now. Then it takes the hit. Other requests schedule as before. The value is the most forward passes it waits: only a pass in which the prefill schedules a forward counts, so an idle prefill waits for a long transfer. A failed or aborted predecessor ends the wait. At the limit the request computes the rest of its prompt without that hit, and a warning names it. `0`: no wait. |
+ | `SGLANG_NEURON_KIMI_K3_STEP_LOG` | `0` | `1`: the Kimi-K3 decode worker logs one `K3STEP` line for each harvested verify step, on the first DCP rank of each replica: the epoch time, the replica, the step, the context, `k + 1`, the batch rows, and for each row its row 0, its accepted rows and the end of its request id (`-` for a row without a request, `x` for a row that the harvest did not store). Debug only. |
+ | `SGLANG_NEURON_CPU_MODE` | `0` | `1`: no Neuron device. The graphs compile with `aot_eager` and the ops take their torch paths. Any value but `0` or `1` is refused. |
++| `SGLANG_NEURON_PRECOMPILE` | `1` | `1`: the warm-up first lowers every graph in compile-only mode, so torch-neuronx compiles them side by side (`NEURON_PARALLEL_COMPILE_WORKERS`, 16 by default), then executes each. `0`: each graph compiles at its first warm-up call, one at a time. |
+ 
+ SGLang's own `SGLANG_RETURN_ORIGINAL_LOGPROB` (logprobs of the untempered distribution) is read by the device sampler
+ too, and accepts `true`, `1`, `false` and `0` only, in any case.
+diff --git a/sglang_neuron/backend/envs.py b/sglang_neuron/backend/envs.py
+index 49facb7..79a9625 100644
+--- a/sglang_neuron/backend/envs.py
++++ b/sglang_neuron/backend/envs.py
+@@ -1,4 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
++# Portions of this file (the warm-up compile queue behind SGLANG_NEURON_PRECOMPILE) come from sgl-project/sglang-neuron
++# pull request #11, head 098a6339bbba, applied unchanged; Apache-2.0.
+ """The process-level switch of the plugin's Neuron backend, and the NKI trace-cache setting.
+ 
+ torch-neuronx reads its own compiler and runtime variables; this module forwards no names to it.
+@@ -15,6 +17,8 @@ os.environ.setdefault("NKI_DISABLE_TRACE_CACHE", "1")
+ _BOOLEAN_DEFAULTS = {
+     # no Neuron device: the CPU test suites run the torch paths
+     "SGLANG_NEURON_CPU_MODE": False,
++    # the warm-up queues every graph's compile before it executes the first (model_executor/graph_runner._precompile)
++    "SGLANG_NEURON_PRECOMPILE": True,
+ }
+ 
+ 
 diff --git a/sglang_neuron/env_registry.py b/sglang_neuron/env_registry.py
-index 7e905db..4e62898 100644
+index 7e905db..829191e 100644
 --- a/sglang_neuron/env_registry.py
 +++ b/sglang_neuron/env_registry.py
-@@ -108,6 +108,29 @@ KNOBS: dict = {
+@@ -1,4 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
++# Portions of this file (the warm-up compile queue behind SGLANG_NEURON_PRECOMPILE) come from sgl-project/sglang-neuron
++# pull request #11, head 098a6339bbba, applied unchanged; Apache-2.0.
+ """Every SGLANG_NEURON_* environment variable the runtime reads, by class.
+ 
+ The platform refuses a launch that sets a SGLANG_NEURON_* name not listed here; otherwise a typo, or a name nothing
+@@ -87,6 +89,7 @@ KNOBS: dict = {
+     "SGLANG_NEURON_MAX_INFLIGHT_LAUNCHES": CONFIG,
+     # no Neuron device: the CPU tests run the torch paths
+     "SGLANG_NEURON_CPU_MODE": DEBUG,
++    "SGLANG_NEURON_PRECOMPILE": CONFIG,
+     # diagnostics and profiling
+     "SGLANG_NEURON_DEBUG_MESH": DEBUG,
+     # GLM-5.2's logit test: teacher forcing and raw logits (models/glm52/logit_probe)
+@@ -108,6 +111,31 @@ KNOBS: dict = {
      # the SGLang Diffusion platform (sglang_neuron/diffusion/envs.py; docs/model-recipes/flux1-dev.md)
      "SGLANG_NEURON_REQUIRE_NKI_KERNELS": DEBUG,
      "SGLANG_NEURON_DISABLE_NKI_KERNELS": DEBUG,
@@ -121,7 +172,9 @@ index 7e905db..4e62898 100644
 +    "SGLANG_NEURON_MIMO_RLG_DIR": DEBUG,
 +    # MiMo-V2's prompt logprobs on the prefill graph (models/mimo_v2/launch.prompt_lp_width): the top-k width, 0 off
 +    "SGLANG_NEURON_MIMO_PROMPT_LP": CONFIG,
-+    # MiMo-V2 EAGLE test switches (models/mimo_v2/spec_worker.py, sglang_model.reserve_hbm; D-P3-PLAN-37): teacher-forced
++    # MiMo-V2's prefill qkv_proj as the FP8 block GEMM NKI kernel (models/mimo_v2/launch.qkv_nki): 1 on, unset or 0 off
++    "SGLANG_NEURON_MIMO_FP8_QKV_NKI": CONFIG,
++    # MiMo-V2 EAGLE test switches (models/mimo_v2/spec_worker.py, sglang_model.reserve_hbm): teacher-forced
 +    # drafts for requests that carry a reference continuation, and device memory held from the weight load
 +    "SGLANG_NEURON_MIMO_FORCE_DRAFT": BENCHMARK,
 +    "SGLANG_NEURON_MIMO_HBM_RESERVE_GIB": BENCHMARK,
@@ -141,7 +194,7 @@ index 7e905db..4e62898 100644
      "SGLANG_NEURON_WAN_VAE_PATCH_PARALLEL_SIZE": CONFIG,
      "SGLANG_NEURON_VAE_MAX_DEVICE_GATHER_BYTES": CONFIG,
 diff --git a/sglang_neuron/general_plugin.py b/sglang_neuron/general_plugin.py
-index c6defe6..2eb7566 100644
+index c6defe6..70cd8d2 100644
 --- a/sglang_neuron/general_plugin.py
 +++ b/sglang_neuron/general_plugin.py
 @@ -159,10 +159,12 @@ def _validate_request(original_fn, self, obj, input_ids, *args, **kwargs):
@@ -225,7 +278,7 @@ index c6defe6..2eb7566 100644
 +    from sglang_neuron.managers import prompt_logprobs
 +
      ns = getattr(logits_output, "neuron_sample", None)
-+    # a prefill with input logprobs: the rows the prefill graph's prompt logprobs fill (D-P3-API-01 (5)); a forward
++    # a prefill with input logprobs: the rows the prefill graph's prompt logprobs fill; a forward
 +    # without them, or a server whose prefill returns none (admission refuses such a request), fills nothing
 +    width = _prompt_logprobs_width()
 +    rows = prompt_logprobs.rows_of(forward_batch) if width else None
@@ -295,12 +348,12 @@ index c6defe6..2eb7566 100644
      --enable-deterministic-inference, but every non-greedy device sampler keys its draws on it."""
 diff --git a/sglang_neuron/host_fallback.py b/sglang_neuron/host_fallback.py
 new file mode 100644
-index 0000000..787bb5e
+index 0000000..2c6e353
 --- /dev/null
 +++ b/sglang_neuron/host_fallback.py
 @@ -0,0 +1,240 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""Per-request host fallback of the device sampler (G3-api#5 method B, scheme B1; P3-T27, D-P3-PLAN-34 / 43).
++"""Per-request host fallback of the device sampler (method B, scheme B1).
 +
 +A device-sampler server samples every row in the graph (sampling.py). The options no device sampler applies --
 +penalties (frequency / presence / repetition), ``min_new_tokens``, ``logit_bias`` and the grammars of structured output
@@ -557,12 +610,12 @@ index 5022ae8..e85412f 100644
      """A linear layer whose input features are sharded over ``tp_group``: each rank holds ``in_features / tp``
 diff --git a/sglang_neuron/managers/prompt_logprobs.py b/sglang_neuron/managers/prompt_logprobs.py
 new file mode 100644
-index 0000000..20ada79
+index 0000000..70d2f11
 --- /dev/null
 +++ b/sglang_neuron/managers/prompt_logprobs.py
 @@ -0,0 +1,93 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""The host side of a model's prompt (input-token) logprobs computed on the device (P3-T23, D-P3-API-01).
++"""The host side of a model's prompt (input-token) logprobs computed on the device.
 +
 +A prefill graph with prompt logprobs (MiMo-V2's ``prompt_lp`` switch, ops/mimo_v2/prompt_logprobs.pack) takes
 +``next_ids`` [T] int32, the next prompt token of every row, and returns ``prompt_logprobs`` [T, 2k + 2] FP32 per row:
@@ -655,10 +708,61 @@ index 0000000..20ada79
 +        logits_output.input_top_logprobs_val = None
 +        logits_output.input_top_logprobs_idx = None
 diff --git a/sglang_neuron/mem_cache/hybrid_swa.py b/sglang_neuron/mem_cache/hybrid_swa.py
-index af28895..c877da1 100644
+index af28895..968d7ed 100644
 --- a/sglang_neuron/mem_cache/hybrid_swa.py
 +++ b/sglang_neuron/mem_cache/hybrid_swa.py
-@@ -212,9 +212,12 @@ def prefill_chunks_in_flight(pp_size: int, overlap_off: bool) -> int:
+@@ -188,21 +188,47 @@ def configure(server_args, architecture: str, spec, policy) -> None:
+ 
+ 
+ def window_demand(*, window: int, page: int, requests: int, interval: int, chunk: int, chunks_in_flight: int,
+-                  tree: bool) -> int:
++                  tree: bool, draft_tokens: int = 1, decode_alloc: int | None = None) -> int:
+     """The most window-pool tokens ``requests`` running requests of one attention-DP worker hold at once.
+ 
+     Per request: what its frees keep behind its position (``kept``: the window on the chunk cache, whole pages of
+     ``max(window, page)`` under a tree), the eviction interval, a page the free rounds down and the page the next decode
+     step takes. Under a tree it also locks the matched checkpoint's window: up to ``kept`` plus the page the insert
+     rounds to. Plus a chunk per prefill chunk in flight and the reserved page 0. On the chunk cache this is SGLang's
+-    request cap (compute_swa_request_cap; under PP with sglang_patches.pp_pool_resolve's chunk count)."""
++    request cap (compute_swa_request_cap; under PP with sglang_patches.pp_pool_resolve's chunk count).
++
++    Under speculative decoding SGLang's cap counts the eviction interval once per draft token and the decode step's
++    allocation as the spec worker takes it (``draft_tokens`` and ``decode_alloc``, from decode_terms); without it they
++    are 1 and a page."""
+     kept = -(-max(window, page) // page) * page if tree else window
+-    per_request = kept + interval + 2 * page
++    if decode_alloc is None:
++        decode_alloc = page
++    per_request = kept + interval * draft_tokens + page + decode_alloc
+     if tree:
+         per_request += kept + page
+     return per_request * requests + chunks_in_flight * chunk + page
+ 
+ 
++def decode_terms(page: int) -> dict:
++    """The per-request terms of SGLang's compute_swa_request_cap that depend on speculative decoding, read the way it
++    reads them: ``draft_tokens`` (the draft tokens a step verifies, 1 without speculation) and ``decode_alloc`` (a page
++    without speculation; the spec worker's allocation per request otherwise, doubled under the overlap schedule)."""
++    from sglang.srt.model_executor import pool_configurator as sizing
++
++    spec, schedule = sizing.get_spec(), sizing.get_schedule()
++    draft = spec.speculative_num_draft_tokens or 1
++    if spec.speculative_algorithm is None:
++        alloc = page
++    elif schedule.disable_overlap_schedule:
++        alloc = sizing.spec_decode_alloc_len_per_request(
++            page_size=page, speculative_num_steps=spec.speculative_num_steps,
++            speculative_eagle_topk=spec.speculative_eagle_topk,
++            speculative_num_draft_tokens=spec.speculative_num_draft_tokens)
++    else:
++        alloc = 2 * sizing.get_alloc_len_per_decode()
++    return {"draft_tokens": int(draft), "decode_alloc": int(alloc)}
++
++
+ def prefill_chunks_in_flight(pp_size: int, overlap_off: bool) -> int:
+     """Prefill chunks a stage holds window KV for at once: one, two under overlap scheduling, and under PP at least one
+     per micro-batch, since SGLang's PP loop schedules a request's next chunk before the stage has run the previous one.
+@@ -212,9 +238,12 @@ def prefill_chunks_in_flight(pp_size: int, overlap_off: bool) -> int:
  
  def window_cell_share(pool) -> float:
      """A window-pool token's KV bytes over a full-pool token's in ``pool`` (SWAKVPool): what a window token costs the
@@ -673,6 +777,15 @@ index af28895..c877da1 100644
  
      return cell(pool.swa_kv_pool) / cell(pool.full_kv_pool)
  
+@@ -255,7 +284,7 @@ def check_window_pool(model_runner, window: int) -> None:
+         interval=max(1, int(envs.SGLANG_SWA_EVICTION_INTERVAL.get())), chunk=chunk,
+         chunks_in_flight=prefill_chunks_in_flight(int(getattr(sa, "pp_size", 1) or 1),
+                                                   bool(resolution_result(sa, "disable_overlap_schedule", False))),
+-        tree=tree)
++        tree=tree, **decode_terms(int(model_runner.page_size)))
+     cache = "radix cache" if tree else "chunk cache"
+     if pool < demand:
+         share = window_cell_share(model_runner.token_to_kv_pool)
 diff --git a/sglang_neuron/mem_cache/memory_pool.py b/sglang_neuron/mem_cache/memory_pool.py
 index d25ef15..08da241 100644
 --- a/sglang_neuron/mem_cache/memory_pool.py
@@ -848,14 +961,14 @@ index d25ef15..08da241 100644
  _POOL_OPTIONS_OFF = {"post_capture_active": False, "quant_method": None, "kv_cache_layout": None,
                       "enable_kv_cache_copy": False}
 diff --git a/sglang_neuron/model_executor/async_execution.py b/sglang_neuron/model_executor/async_execution.py
-index 3c52a25..f2d04ac 100644
+index 3c52a25..9151de8 100644
 --- a/sglang_neuron/model_executor/async_execution.py
 +++ b/sglang_neuron/model_executor/async_execution.py
 @@ -51,6 +51,99 @@ _token_io = {"width": 0, "pp": None, "host_ids": False}
  _inline_results = {"on": False}
  
  
-+# A graph's optional outputs (P3-T04, D-P3-PRE-06; tasks.json conventions.graph_interface.runtime): the DEVICE_ONLY
++# A graph's optional outputs (tasks.json conventions.graph_interface.runtime): the DEVICE_ONLY
 +# ones stay on the device and are handed over through DeviceOutputs (take_device_output / read_rows), never in a
 +# step's readback; the READBACK ones are read with the step's other outputs into ``res.neuron_extra``.
 +DEVICE_ONLY_KEYS = frozenset({"final_hidden", "aux_hidden", "row_logits_s", "row_logits_p"})
@@ -1065,10 +1178,17 @@ index 3c52a25..f2d04ac 100644
  
  
 diff --git a/sglang_neuron/model_executor/graph_runner.py b/sglang_neuron/model_executor/graph_runner.py
-index 4ef0dd5..b4577a9 100644
+index 4ef0dd5..4d638a1 100644
 --- a/sglang_neuron/model_executor/graph_runner.py
 +++ b/sglang_neuron/model_executor/graph_runner.py
-@@ -21,6 +21,7 @@ copy, and a device token future passes through as it is.
+@@ -1,4 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
++# Portions of this file (the warm-up compile queue behind SGLANG_NEURON_PRECOMPILE) come from sgl-project/sglang-neuron
++# pull request #11, head 098a6339bbba, applied unchanged; Apache-2.0.
+ """The Neuron model runtime and SGLang's graph runner slot.
+ 
+ Neuron runs static shapes, one compiled graph per bucket. This module owns:
+@@ -21,6 +23,7 @@ copy, and a device token future passes through as it is.
  from __future__ import annotations
  
  import contextlib
@@ -1076,7 +1196,7 @@ index 4ef0dd5..b4577a9 100644
  import logging
  import os
  import time
-@@ -37,6 +38,8 @@ from sglang.srt.model_executor.runner.base_runner import BaseRunner
+@@ -37,6 +40,8 @@ from sglang.srt.model_executor.runner.base_runner import BaseRunner
  
  from sglang_neuron import envs
  from sglang_neuron.attention.backend import NeuronForwardMetadata
@@ -1085,7 +1205,7 @@ index 4ef0dd5..b4577a9 100644
  from sglang_neuron.model_executor.runtime_init import SCRATCHPAD_PAGE_MB, neuron_device
  
  logger = logging.getLogger(__name__)
-@@ -54,6 +57,45 @@ def pp_batch_fingerprint(md, token_ids, rids=None) -> int:
+@@ -54,6 +59,45 @@ def pp_batch_fingerprint(md, token_ids, rids=None) -> int:
      return zlib.crc32(head + md.seq_lens.to(torch.int64).contiguous().numpy().tobytes() + ids + requests)
  
  
@@ -1131,7 +1251,157 @@ index 4ef0dd5..b4577a9 100644
  def _output_tensor(out):
      """One output tensor of a step, for a host read that waits for it: the sampled tokens, a stage's boundary, or the
      host sampler's logits."""
-@@ -991,10 +1033,11 @@ class NeuronModelRuntime:
+@@ -107,6 +151,33 @@ DUMMY_LIVE_CTX = 1024
+ # run the original GraphModule eagerly
+ _NO_EAGER_FALLBACK = {"fallback_execution": False}
+ 
++
++def _deferrable(backend_name: str, runner):
++    """``backend_name``'s dynamo backend, whose compiled graphs return placeholders of their outputs' shapes instead of
++    executing while ``runner.defer_execution`` is set (GraphRunner._precompile)."""
++    from torch._dynamo.backends.registry import lookup_backend
++
++    backend = lookup_backend(backend_name)
++
++    def compile_fn(gm, example_inputs, **kwargs):
++        compiled = backend(gm, example_inputs, **kwargs)
++        outputs = next(n for n in gm.graph.nodes if n.op == "output").args[0]
++        flat = outputs if isinstance(outputs, (tuple, list)) else (outputs,)
++        specs = [getattr(n, "meta", {}).get("example_value") for n in flat]
++
++        def run(*args):
++            if not runner.defer_execution:
++                return compiled(*args)
++            device = next(a.device for a in args if isinstance(a, torch.Tensor))
++            out = [None if not isinstance(v, torch.Tensor) else
++                   torch.empty((), dtype=v.dtype, device=device).as_strided(tuple(v.shape), (0,) * v.dim())
++                   for v in specs]
++            return tuple(out) if isinstance(outputs, (tuple, list)) else out[0]
++
++        return run
++
++    return compile_fn
++
+ # _check_boundary_in_slots' default: take this thread's writeback record itself
+ _TAKE = object()
+ 
+@@ -141,6 +212,32 @@ def check_in_place(written, targets: Dict[str, torch.Tensor], kind: str) -> None
+                            "forward")
+ 
+ 
++def check_page_slots(slots: torch.Tensor, n: int, page: int, what: str) -> None:
++    """Raise unless the first ``n`` of a prefill chunk's ``slots`` fill whole pages from a page boundary: row ``r`` is
++    slot ``p * page + r % page`` with one page ``p`` for each group of ``page`` rows, the layout a page-wise KV write
++    (ops/mimo_v2/attention.write_kv_pages) relies on. SGLang starts every chunk on a page: its radix match is cut to
++    whole pages (sglang mem_cache/radix_cache.py, RadixKey.page_aligned in match_prefix) and a chunk ends on a page
++    (sglang managers/schedule_policy.py, the chunked extend_len); this plugin's paged allocator hands a chunk's tokens
++    out page by page (mem_cache/allocator.alloc_extend_pages), and build_model_inputs asserts the cached length is a
++    whole number of pages."""
++    if n == 0:
++        return
++    s = slots[:n].to(torch.long)
++    # rows on the reserved page 0 are dummies (a warm-up's synthetic chunk, slot 0 throughout); the rest must be a
++    # prefix of the chunk, as a request's real tokens are
++    real = s >= page
++    n = int(real.sum())
++    if not bool(real[:n].all()):
++        raise RuntimeError(f"{what}: the prefill chunk's real slots are not a prefix of its rows "
++                           f"(first slots {s[:8].tolist()}); the page-wise KV write needs that layout")
++    s = s[:n]
++    r = torch.arange(n)
++    pages = s // page
++    if n and not (bool((s % page == r % page).all()) and bool((pages == pages[r // page * page]).all())):
++        raise RuntimeError(f"{what}: the prefill chunk's {n} slots do not fill pages of {page} from a page boundary "
++                           f"(first slots {s[:8].tolist()}); the page-wise KV write needs that layout")
++
++
+ def _round_up(x: int, m: int) -> int:
+     return (x + m - 1) // m * m
+ 
+@@ -426,6 +523,9 @@ class NeuronModelRuntime:
+         # layers with full-pool pages), and a KV pool whose published layout (kv_cp_size, kv_cp_rank,
+         # kv_cp_interleave; a pool that publishes none has no CP) is not the one the model declares.
+         self.kv_cp_size = int(getattr(sgl_model, "kv_cp_size", 1) or 1)
++        # a model whose prefill writes its KV by whole pages (models/mimo_v2: ops/mimo_v2/attention.write_kv_pages):
++        # every prefill chunk's slots are checked to fill pages from a page boundary (check_page_slots)
++        self.prefill_kv_pages = bool(getattr(sgl_model, "prefill_kv_pages", False))
+         if self.block_size % self.kv_cp_size:
+             raise ValueError(f"page size {self.block_size} is not a multiple of the KV CP degree {self.kv_cp_size}")
+         self.kv_cp_interleave = self.block_size // self.kv_cp_size
+@@ -651,8 +751,14 @@ class NeuronModelRuntime:
+         # every warmed bucket is its own static graph (dynamic=False): dynamo would otherwise mark a dim dynamic once
+         # another family's call through the same code saw another size, and torch-neuronx's NKI wrapper refuses
+         # symbolic shapes
+-        self.compiled = torch.compile(self.execution_model, backend=stack.compile_backend_name(cpu_mode=cpu_mode),
+-                                      fullgraph=True, dynamic=False, options=options)
++        backend = stack.compile_backend_name(cpu_mode=cpu_mode)
++        # warmup_all lowers every shape before it executes the first (_precompile)
++        self.defer_execution = False
++        self.precompiles = self._precompiles(cpu_mode, declared_direct)
++        if self.precompiles:
++            backend = _deferrable(backend, self)
++        self.compiled = torch.compile(self.execution_model, backend=backend, fullgraph=True, dynamic=False,
++                                      options=options)
+         # the ranks meet before a model execution whose NEFF differs from the last one (program_fence), in place of the
+         # runtime's per-execution barrier: on an aggregated server, and wherever this runtime has more than one shape
+         from sglang_neuron.model_executor import program_fence
+@@ -710,6 +816,12 @@ class NeuronModelRuntime:
+         if self.sgl_model.segmented_prefill:
+             check_prefill_tiles(tb for kind, tb, _ in shapes if kind == "prefill")
+         tp_barrier()
++        # one compiler environment from the first submit to the last execution: torch-neuronx's compile workers read
++        # it when they run a queued compile, not when it is submitted
++        scope = contextlib.ExitStack()
++        scope.enter_context(stack.compile_scope(self.compiler_args))
++        if getattr(self, "precompiles", False):
++            self._precompile(shapes)
+         # the ranks compare each executor's NEFF before its first submit (spmd_check.note_first_call)
+         group = None
+         if not backend_envs.SGLANG_NEURON_CPU_MODE:
+@@ -741,6 +853,7 @@ class NeuronModelRuntime:
+             if targets and armed:
+                 # and the tensors the graph declares it writes (a model's KV caches beside its kernels' outputs)
+                 check_in_place(written, targets, kind)
++        scope.close()
+         if group is not None:
+             # every shape warmed with a recorded NEFF on every rank, one program per shape on all of them
+             spmd_check.check(group, self.tp_size)
+@@ -756,6 +869,34 @@ class NeuronModelRuntime:
+         self._warmed = True
+         logger.info("[neuron] warmup done in %.1fs (%d shapes)", time.time() - t0, len(shapes))
+ 
++    def _precompiles(self, cpu_mode: bool, direct: bool) -> bool:
++        """Whether warmup_all lowers every shape before it executes the first (``SGLANG_NEURON_PRECOMPILE``, on by
++        default): a device process whose calls all go through the compiled graph (no direct submit, no PP seam)."""
++        from sglang_neuron.backend import envs as backend_envs
++
++        return (backend_envs.SGLANG_NEURON_PRECOMPILE and not cpu_mode and not direct
++                and not getattr(self, "pp_active", False))
++
++    def _precompile(self, shapes) -> None:
++        """Trace every shape, executing nothing, so their NEFFs compile side by side on torch-neuronx's compile workers
++        (``NEURON_PARALLEL_COMPILE_WORKERS``, 16 by default; its backend submits a compile and returns) instead of one
++        at a time under the warm-up's first call of each shape. The calls return placeholders (_deferrable); the
++        warm-up's calls then hit the same dynamo cache entries and execute, each waiting for its NEFF.
++
++        Each rank traces every shape (its calls need the cache entries) but starts at its own: the ranks' graphs are
++        one SPMD program, so the first rank to trace a shape submits the compile the others then find, and every
++        compile starts within the first rounds of tracing instead of after all the shapes before it."""
++        t0 = time.time()
++        compiled = getattr(self.compiled, "__wrapped__", self.compiled)
++        start = self.tp_rank % len(shapes) if shapes else 0
++        self.defer_execution = True
++        try:
++            for kind, bucket, context in shapes[start:] + shapes[:start]:
++                compiled(**self._synthetic_inputs(kind, bucket, context))
++        finally:
++            self.defer_execution = False
++        logger.info("[neuron] traced %d shapes in %.1fs, their compiles queued", len(shapes), time.time() - t0)
++
+     def _synthetic_inputs(self, kind: str, bucket: int, context: Optional[int] = None) -> dict:
+         """Warm-up and idle-rank dummy inputs. KV writes land only in SGLang's reserved page 0 (slot 0) and reads only
+         touch block 0, so a dummy never disturbs live requests."""
+@@ -991,10 +1132,11 @@ class NeuronModelRuntime:
          self, md: NeuronForwardMetadata, token_ids: torch.Tensor, bucket: int,
          temperatures: Optional[torch.Tensor] = None, token_plan=None,
          seeds: Optional[torch.Tensor] = None, filters: Optional[torch.Tensor] = None, *,
@@ -1145,7 +1415,25 @@ index 4ef0dd5..b4577a9 100644
          from sglang_neuron.backend.device_io import upload, upload_many
          from sglang_neuron.mem_cache import hybrid_swa
  
-@@ -1149,6 +1192,11 @@ class NeuronModelRuntime:
+@@ -1011,6 +1153,8 @@ class NeuronModelRuntime:
+             positions[:n] = md.positions
+             slot_mapping = torch.zeros(T, dtype=torch.long)
+             slot_mapping[:n] = md.slot_mapping
++            if self.prefill_kv_pages:
++                check_page_slots(slot_mapping, n, self.block_size, "full pool")
+             max_blocks = self.buckets.max_blocks()
+             if self.prefill_table_pad:
+                 max_blocks += self.buckets.prefill_token_buckets[-1] // self.block_size
+@@ -1070,6 +1214,8 @@ class NeuronModelRuntime:
+         window_hosts = []
+         if self.window_pool is not None:
+             window_hosts.append(hybrid_swa.window_slots(self.window_pool, slot_mapping))
++            if md.is_prefill and self.prefill_kv_pages:
++                check_page_slots(window_hosts[-1], n, self.block_size, "window pool")
+             if md.is_prefill:
+                 window_hosts.append(hybrid_swa.window_blocks(self.window_pool, block_table, self.block_size))
+         dcp_keys = [] if bounds is None else [key for key in bounds if key[0] != "start_blocks"]
+@@ -1149,6 +1295,11 @@ class NeuronModelRuntime:
          )
          if token_control is not None:
              out["token_control"] = token_control
@@ -1157,11 +1445,11 @@ index 4ef0dd5..b4577a9 100644
          from sglang_neuron.sampling import DRAWING_MODES
  
          if self.sampler_mode in DRAWING_MODES:
-@@ -1264,16 +1312,49 @@ class NeuronModelRuntime:
+@@ -1264,16 +1415,49 @@ class NeuronModelRuntime:
                  else:
                      out = self.compiled(**kwargs)
              launch_event = device_io.after_launch()
-+        # the streamed dispatch of a dict output (D-P3-PRE-06, conventions.graph_interface.runtime (2)): the taps'
++        # the streamed dispatch of a dict output (conventions.graph_interface.runtime (2)): the taps'
 +        # aux record to its sink, the DEVICE_ONLY outputs out of the readback (DeviceOutputs), then the rest as before
 +        device_outputs = None
 +        if isinstance(out, dict):
@@ -1208,7 +1496,7 @@ index 4ef0dd5..b4577a9 100644
          fixed_tokens = bool(self.decode_token_width)
          # the host-ids mode (a megakernel runtime that takes its ids on the host): a step of any row count within its
          # outputs is pending (the pending sample reads its real rows), and an idle call is never read
-@@ -1288,14 +1369,17 @@ class NeuronModelRuntime:
+@@ -1288,14 +1472,17 @@ class NeuronModelRuntime:
              res = LogitsProcessorOutput(next_token_logits=torch.zeros((n_real, 0), dtype=torch.float32),
                                          hidden_states=None)
              return mark_pending(res, PendingSample(out, n_real, keep_alive=kwargs, launch_event=launch_event,
@@ -1228,7 +1516,7 @@ index 4ef0dd5..b4577a9 100644
          res = LogitsProcessorOutput(next_token_logits=torch.zeros((n_real, 0), dtype=torch.float32),
                                      hidden_states=None)
          sample["tokens"] = sample.pop("token_ids").to(torch.int64)
-@@ -1303,10 +1387,42 @@ class NeuronModelRuntime:
+@@ -1303,10 +1490,42 @@ class NeuronModelRuntime:
          # rows are checked where the copy thread materializes them (PendingSample.materialize)
          from sglang_neuron.model_executor.async_execution import refuse_invalid_token_ids
  
@@ -1272,7 +1560,7 @@ index 4ef0dd5..b4577a9 100644
      def _submit(self, kwargs: dict, phase=None):
          """Launch one call of the family's graph with ``kwargs``; its device outputs and launch event, nothing read (a
          megakernel step's calls, read together through step_output)."""
-@@ -1365,7 +1481,8 @@ class NeuronModelRuntime:
+@@ -1365,7 +1584,8 @@ class NeuronModelRuntime:
          if not getattr(self, "pp_active", False):
              if pp_proxy is not None:
                  raise RuntimeError("a pipeline boundary reached a runtime that is not a pipeline stage")
@@ -1282,7 +1570,7 @@ index 4ef0dd5..b4577a9 100644
              return self._run(kwargs, n_real=1, phase="prefill")
          fingerprint = pp_batch_fingerprint(md, token_ids, getattr(fb, "rids", None))
          try:
-@@ -1378,6 +1495,16 @@ class NeuronModelRuntime:
+@@ -1378,6 +1598,16 @@ class NeuronModelRuntime:
              raise
          return self._run_stage(kwargs, 1, "prefill", fingerprint)
  
@@ -1300,7 +1588,7 @@ index 4ef0dd5..b4577a9 100644
      def _poison_seam_after_receive(self, cause: str) -> None:
          """A step that received a boundary and failed before its forward never releases the slots: the seam is out of
 diff --git a/sglang_neuron/models/catalog.py b/sglang_neuron/models/catalog.py
-index 5b550c1..f4a4966 100644
+index 5b550c1..a849491 100644
 --- a/sglang_neuron/models/catalog.py
 +++ b/sglang_neuron/models/catalog.py
 @@ -123,6 +123,9 @@ class ModelSpec:
@@ -1325,7 +1613,7 @@ index 5b550c1..f4a4966 100644
 +                                   hybrid_swa_memory=True,
 +                                   launch_hooks="sglang_neuron.models.mimo_v2.launch",
 +                                   # multi-layer EAGLE over the checkpoint's MTP layers and DFLASH over its dflash/
-+                                   # draft (models/mimo_v2/spec_worker.py, D-P3-DFL-01)
++                                   # draft (models/mimo_v2/spec_worker.py)
 +                                   speculative_algorithms=("EAGLE", "DFLASH"),
 +                                   speculative_overlap=("EAGLE", "DFLASH")),
      "DeepseekV2ForCausalLM": ModelSpec(package="sglang_neuron.models.deepseek_v2",
@@ -1563,16 +1851,16 @@ index 0000000..d6e442d
 +    registry.register(TARGET, handle_model_specific_adjustments, around)
 diff --git a/sglang_neuron/sglang_patches/mimo_v2_multimodal.py b/sglang_neuron/sglang_patches/mimo_v2_multimodal.py
 new file mode 100644
-index 0000000..e000564
+index 0000000..173fe5c
 --- /dev/null
 +++ b/sglang_neuron/sglang_patches/mimo_v2_multimodal.py
 @@ -0,0 +1,131 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""Two changes to SGLang's MiMo-V2 multimodal input path for a Neuron launch (P3-T36, D-P3-MM-01, D-P3-MM-03 (3)).
++"""Two changes to SGLang's MiMo-V2 multimodal input path for a Neuron launch.
 +
 +1. ``MiMoProcessor.has_audio_track``: without torchcodec (the serving image has no FFmpeg shared libraries for it,
-+   D-P3-MM-03) SGLang raises for every video request. Video audio tracks are not served on Neuron (D-P3-ORCH-01 (6),
-+   GAP-MM-VIDEO-AUDIO), so when torchcodec is unavailable the probe opens the video with PyAV: no audio stream gives
++   the development notes) SGLang raises for every video request. Video audio tracks are not served on Neuron,
++ so when torchcodec is unavailable the probe opens the video with PyAV: no audio stream gives
 +   False, as torchcodec does on the GPU for such a video; a video with an audio stream is refused with a ValueError
 +   (HTTP 400) that says so. With torchcodec the upstream function runs unchanged.
 +2. ``TokenizerManager._create_tokenized_object``: a MiMo-V2 multimodal launch refuses, with a ValueError (HTTP 400,
@@ -1737,7 +2025,7 @@ index 492dd91..40160dc 100644
 +                           "quantized with it would be refused before the platform answers the name")
 diff --git a/sglang_neuron/sglang_patches/retract_logprob_start.py b/sglang_neuron/sglang_patches/retract_logprob_start.py
 new file mode 100644
-index 0000000..9af6f78
+index 0000000..300ad84
 --- /dev/null
 +++ b/sglang_neuron/sglang_patches/retract_logprob_start.py
 @@ -0,0 +1,59 @@
@@ -1751,7 +2039,7 @@ index 0000000..9af6f78
 +for input logprobs of the tokens the request already generated. Neuron's prefill graphs return the sampled rows'
 +logits only (general_plugin refuses prompt logprobs at admission), the batch result has no ``input_token_logprobs``,
 +and ``SchedulerLogprobResultProcessor.add_input_logprob_return_values`` asserts: the scheduler process dies and the
-+server with it (P3-T09, job p3-1m-rt, D-P3-1M-08).
++server with it (job p3-1m-rt).
 +
 +Here, AROUND ``Req.reset_for_retract``: once upstream reset the request, a request that asked for no prompt logprobs
 +(``logprob_start_len`` at or past its prompt) gets ``logprob_start_len = len(origin_input_ids) + len(output_ids)``,
@@ -1763,9 +2051,9 @@ index 0000000..9af6f78
 +tokens, as it does for a request without logprobs.
 +
 +Against GPU SGLang: its re-prefill computes logprobs of the regenerated tokens as input logprobs, which a
-+non-streamed response would carry; here it carries none (reports/P3/gaps.md GAP-1M-RETRACT-LP).
++non-streamed response would carry; here it carries none.
 +
-+Upstream: none on GPU. The hook goes away once Neuron's prefill returns input logprobs (prompt_lp, P3 p3-api) and
++Upstream: none on GPU. The hook goes away once Neuron's prefill returns input logprobs (prompt_lp) and
 +fills them for these rows.
 +
 +Targets md5-pinned against upstream SGLang 43881a7: ``Req.reset_for_retract`` (wrapped); relied on:
@@ -1802,7 +2090,7 @@ index 0000000..9af6f78
 +    registry.register(TARGET, reset_for_retract, around)
 diff --git a/sglang_neuron/sglang_patches/spec_overlap_schedule.py b/sglang_neuron/sglang_patches/spec_overlap_schedule.py
 new file mode 100644
-index 0000000..9a7c037
+index 0000000..a685e31
 --- /dev/null
 +++ b/sglang_neuron/sglang_patches/spec_overlap_schedule.py
 @@ -0,0 +1,47 @@
@@ -1813,7 +2101,7 @@ index 0000000..9a7c037
 +family and NGRAM decoding whenever SGLang's device is ``cpu``, and the platform sets that device (its tensors live on the
 +host) before SGLang resolves the speculative arguments. A model whose own speculative worker serves the overlap schedule
 +declares the algorithm in its catalog entry (catalog.ModelSpec.speculative_overlap; MiMo-V2's EAGLE worker,
-+models/mimo_v2/spec_worker.py, D-P3-MTP-02); for its launch the pass leaves the schedule as the launch set it. Every
++models/mimo_v2/spec_worker.py); for its launch the pass leaves the schedule as the launch set it. Every
 +other launch runs upstream's pass. ``_handle_eagle_family`` calls the pass by its module-level name, so the wrapper is
 +the one it calls. A launch hook: SGLang resolves the arguments in the launching process.
 +

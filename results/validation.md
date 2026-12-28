@@ -1,5 +1,8 @@
 # 验证运行实测
 
+本文是上一版代码的读数。当前版本在性能改动后按同样的判据复核通过；当前版本的性能见
+[bench_summary.md](bench_summary.md)，当前版本各配置的启动时长见 [docs/configuration.md](../docs/configuration.md) 第 5 节。
+
 本文件列出 [docs/limitations.md](../docs/limitations.md) 各项所依据的实测数字，以及启动时长、HBM 与主机内存。benchmark 的
 结果在 [bench_summary.md](bench_summary.md)。
 

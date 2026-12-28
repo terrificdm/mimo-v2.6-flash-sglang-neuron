@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Corry K <blueblau@163.com>
-Date: Sat, 12 Dec 2026 12:00:00 +0000
+Date: Sun, 27 Dec 2026 12:00:00 +0000
 Subject: [PATCH 2/4] mimo_v2: MiMo-V2.6-Flash model package, NKI kernels and
  device ops
 
@@ -22,6 +22,12 @@ sglang_neuron/ops/mimo_v2:
 - NKI routed-expert kernels (a copy of the nkilib MoE kernels with the
   GPU dtype-path changes) and the device op wrappers
 - prompt logprobs on the prefill graph
+- prefill speed: the KV pages are written whole (index_put on the 4096 /
+  8192 chunk buckets), and long prompts run in sequence parallelism over the
+  attention TP
+- decode speed: a step of at most 4 rows runs only the local experts its
+  rows selected
+- an optional FP8 qkv NKI kernel for prefill (off by default)
 - launch rules and admission checks, the host SGLang builds
   (MiMoV2ForCausalLM), numerical-test switches (taps, row-logits sink)
 
@@ -32,25 +38,27 @@ imports lazily are added by the next patch.
  sglang_neuron/models/mimo_v2/config.py        |  361 +++
  .../models/mimo_v2/expert_fp8_fallback.json   |    4 +
  sglang_neuron/models/mimo_v2/fp8_codec.py     |  231 ++
- sglang_neuron/models/mimo_v2/launch.py        |  120 +
- sglang_neuron/models/mimo_v2/model.py         |  491 ++++
+ sglang_neuron/models/mimo_v2/launch.py        |  133 +
+ sglang_neuron/models/mimo_v2/model.py         |  589 +++++
  sglang_neuron/models/mimo_v2/rlg_sink.py      |  184 ++
  sglang_neuron/models/mimo_v2/rope.py          |  164 ++
  sglang_neuron/models/mimo_v2/routing.py       |   67 +
- sglang_neuron/models/mimo_v2/sglang_model.py  |  769 +++++++
+ sglang_neuron/models/mimo_v2/sglang_model.py  |  771 ++++++
  sglang_neuron/models/mimo_v2/taps.py          |  192 ++
- sglang_neuron/models/mimo_v2/weights.py       |  532 +++++
+ sglang_neuron/models/mimo_v2/weights.py       |  532 ++++
  sglang_neuron/nki/mimo_v2/__init__.py         |    2 +
  .../nki/mimo_v2/attention_decode_pm.py        |  352 +++
- .../nki/mimo_v2/attention_prefill.py          |  374 ++++
- .../nki/mimo_v2/moe_expert_kernels.py         | 1971 +++++++++++++++++
+ .../nki/mimo_v2/attention_prefill.py          |  374 +++
+ sglang_neuron/nki/mimo_v2/fp8_block_gemm.py   |   85 +
+ sglang_neuron/nki/mimo_v2/kv_page_write.py    |   53 +
+ .../nki/mimo_v2/moe_expert_kernels.py         | 2168 +++++++++++++++++
  sglang_neuron/ops/mimo_v2/__init__.py         |    0
- sglang_neuron/ops/mimo_v2/attention.py        |  405 ++++
+ sglang_neuron/ops/mimo_v2/attention.py        |  461 ++++
  sglang_neuron/ops/mimo_v2/dense_mlp.py        |   29 +
- sglang_neuron/ops/mimo_v2/fp8_linear.py       |  164 ++
- sglang_neuron/ops/mimo_v2/moe_experts.py      |  274 +++
+ sglang_neuron/ops/mimo_v2/fp8_linear.py       |  199 ++
+ sglang_neuron/ops/mimo_v2/moe_experts.py      |  332 +++
  sglang_neuron/ops/mimo_v2/prompt_logprobs.py  |   75 +
- 22 files changed, 6772 insertions(+)
+ 24 files changed, 7369 insertions(+)
  create mode 100644 sglang_neuron/models/mimo_v2/__init__.py
  create mode 100644 sglang_neuron/models/mimo_v2/config.py
  create mode 100644 sglang_neuron/models/mimo_v2/expert_fp8_fallback.json
@@ -66,6 +74,8 @@ imports lazily are added by the next patch.
  create mode 100644 sglang_neuron/nki/mimo_v2/__init__.py
  create mode 100644 sglang_neuron/nki/mimo_v2/attention_decode_pm.py
  create mode 100644 sglang_neuron/nki/mimo_v2/attention_prefill.py
+ create mode 100644 sglang_neuron/nki/mimo_v2/fp8_block_gemm.py
+ create mode 100644 sglang_neuron/nki/mimo_v2/kv_page_write.py
  create mode 100644 sglang_neuron/nki/mimo_v2/moe_expert_kernels.py
  create mode 100644 sglang_neuron/ops/mimo_v2/__init__.py
  create mode 100644 sglang_neuron/ops/mimo_v2/attention.py
@@ -93,7 +103,7 @@ index 0000000..f239615
 +"""
 diff --git a/sglang_neuron/models/mimo_v2/config.py b/sglang_neuron/models/mimo_v2/config.py
 new file mode 100644
-index 0000000..649b986
+index 0000000..88c4228
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/config.py
 @@ -0,0 +1,361 @@
@@ -354,8 +364,8 @@ index 0000000..649b986
 +
 +
 +# --speculative-algorithm the MiMo-V2 host's own worker serves (models/mimo_v2/spec_worker.py): multi-layer EAGLE over
-+# the checkpoint's MTP layers, draft step i on MTP layer i (P3-T29, D-P3-MTP-01), and DFLASH over the checkpoint's
-+# dflash/ draft, a block of 8 (P3-T34, D-P3-DFL-01)
++# the checkpoint's MTP layers, draft step i on MTP layer i, and DFLASH over the checkpoint's
++# dflash/ draft, a block of 8
 +EAGLE, DFLASH = "EAGLE", "DFLASH"
 +SPECULATIVE_ALGORITHMS = (EAGLE, DFLASH)
 +MTP_LAYERS = 3
@@ -392,7 +402,7 @@ index 0000000..649b986
 +
 +
 +def _dflash_problems(server_args, sampler: str) -> list:
-+    """Why a DFLASH launch's speculative settings are not served (D-P3-DFL-01 (1))."""
++    """Why a DFLASH launch's speculative settings are not served."""
 +    import os
 +
 +    problems = []
@@ -470,16 +480,16 @@ index 0000000..d8ea942
 +}
 diff --git a/sglang_neuron/models/mimo_v2/fp8_codec.py b/sglang_neuron/models/mimo_v2/fp8_codec.py
 new file mode 100644
-index 0000000..4985821
+index 0000000..271cda0
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/fp8_codec.py
 @@ -0,0 +1,231 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""The trn2 encoding of MiMo-V2's FP8 block-scaled linear weights (the fused qkv_proj, layer 0's dense MLP; P2-T08).
++"""The trn2 encoding of MiMo-V2's FP8 block-scaled linear weights (the fused qkv_proj, layer 0's dense MLP).
 +
 +The checkpoint stores E4M3FN codes (finite range +-448) with one FP32 dequantization scale per 128 x 128 block; trn2's
-+FP8 is the IEEE-style E4M3 (finite range +-240, the same bit patterns up to 240). Per checkpoint block (D-P2-ORCH-01,
-+contract amendment; D-P2-PL-21):
++FP8 is the IEEE-style E4M3 (finite range +-240, the same bit patterns up to 240). Per checkpoint block (
++contract amendment):
 +
 +* ``halve[s, c] = max |code| > 240`` over all the block's elements (every row the block-scale row ``s`` covers, the
 +  128 columns of column block ``c``), so a block gets the same verdict on every rank whatever part of it a rank reads;
@@ -493,7 +503,7 @@ index 0000000..4985821
 +``[K / 128, N]`` (``rank_block_scale``): output column ``n`` (checkpoint row ``r(n)``) and K block ``kb`` take the
 +encoded scale of block ``(row_map[r(n)], kb)``.
 +
-+The routed experts (P2-T11, D-P2-PL-07): an MXFP4 tensor (``blocks`` [R, C / 2] uint8, two E2M1 codes per byte, the
++The routed experts: an MXFP4 tensor (``blocks`` [R, C / 2] uint8, two E2M1 codes per byte, the
 +low nibble the even element; ``scales`` [R, C / 32] uint8 E8M0, 2^(e - 127)) becomes FP8 E4M3 codes with one
 +power-of-two FP32 scale per output row (``encode_expert_rows``):
 +
@@ -561,7 +571,7 @@ index 0000000..4985821
 +
 +def halve_stats(codes: torch.Tensor, encoded: torch.Tensor, mask: torch.Tensor, row_map: torch.Tensor,
 +                scale: torch.Tensor) -> dict:
-+    """Counts of an encoding (D-P2-PL-21 (6)): blocks, halved blocks, the halved elements ``code * 0.5`` does not hold
++    """Counts of an encoding: blocks, halved blocks, the halved elements ``code * 0.5`` does not hold
 +    exactly, and their largest error in code units and in dequantized value (``scale`` the checkpoint's [S, C / 128]).
 +    Blocks no row falls in are not counted."""
 +    rows = torch.zeros(mask.shape[0], dtype=torch.bool)
@@ -707,10 +717,10 @@ index 0000000..4985821
 +    return codes, row_scale
 diff --git a/sglang_neuron/models/mimo_v2/launch.py b/sglang_neuron/models/mimo_v2/launch.py
 new file mode 100644
-index 0000000..9780356
+index 0000000..ca268ba
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/launch.py
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,133 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""MiMo-V2's launch rules (catalog.ModelSpec.launch_hooks), run in the launching process before any scheduler starts,
 +and its admission rule for each request. Module-level imports are stdlib only (the catalog's rule for launch hooks).
@@ -718,7 +728,7 @@ index 0000000..9780356
 +The launch is refused for what the host's ``check_launch`` refuses (models/mimo_v2/config.launch_problems), here
 +before minutes of loading. A request carrying images, video or audio is refused at admission: the checkpoint names a
 +vision and two audio towers, so SGLang serves it as a multimodal model, and the text graphs would drop the media.
-+A launch with --enable-multimodal serves them on the device (models/mimo_v2/encoder_cache.py, P3-T36); its media
++A launch with --enable-multimodal serves them on the device (models/mimo_v2/encoder_cache.py); its media
 +items larger than the encoder cache are refused with HTTP 400 in the tokenizer manager
 +(sglang_patches/mimo_v2_multimodal.py), where the processed items are known."""
 +
@@ -730,13 +740,26 @@ index 0000000..9780356
 +KV_PAGE_SIZE = 128
 +_MEDIA_FIELDS = ("image_data", "video_data", "audio_data")
 +# SGLANG_NEURON_MIMO_PROMPT_LP=<k>: the prefill graphs return the prompt (input-token) logprobs at top-k width k
-+# (model.MiMoV2Graph prompt_lp; D-P3-API-01); 0 or unset: off. k is at most the device sampler's filter pool
++# (model.MiMoV2Graph prompt_lp); 0 or unset: off. k is at most the device sampler's filter pool
 +# (sampling.TOP_K_MAX), far below a vocabulary shard's width
 +PROMPT_LP_ENV = "SGLANG_NEURON_MIMO_PROMPT_LP"
 +PROMPT_LP_MAX = 256
++# SGLANG_NEURON_MIMO_FP8_QKV_NKI=1: the prefill chunks' fused qkv_proj runs as the FP8 block GEMM NKI kernel
++# (ops/mimo_v2/fp8_linear.py); unset or 0 (the default): the batched XLA form, the graphs of the default build
++QKV_NKI_ENV = "SGLANG_NEURON_MIMO_FP8_QKV_NKI"
 +# the device sampler's host fallback serves MiMo-V2's penalties, logit bias, min_new_tokens and grammars by resampling
-+# their rows on the host from row_logits_s (host_fallback.py, G3-api#5 method B; SGLANG_NEURON_HOST_FALLBACK=0 off)
++# their rows on the host from row_logits_s (host_fallback.py method B; SGLANG_NEURON_HOST_FALLBACK=0 off)
 +HOST_FALLBACK = True
++
++
++def qkv_nki(environ=None) -> bool:
++    """SGLANG_NEURON_MIMO_FP8_QKV_NKI: 1 on, unset or 0 off; another value raises naming the variable."""
++    raw = (os.environ if environ is None else environ).get(QKV_NKI_ENV, "").strip()
++    if raw in ("", "0"):
++        return False
++    if raw == "1":
++        return True
++    raise ValueError(f"{QKV_NKI_ENV}={raw!r}: set it to 1 (on) or 0 (off), or leave it unset")
 +
 +
 +def kv_page_size(server_args) -> int:
@@ -792,16 +815,16 @@ index 0000000..9780356
 +    return ()
 +
 +
-+# The FP8 experts (P2-T11) hand float8_e4m3fn codes to NKI kernels. On trn2 NKI takes a torch float8_e4m3fn tensor only
++# The FP8 experts hand float8_e4m3fn codes to NKI kernels. On trn2 NKI takes a torch float8_e4m3fn tensor only
 +# with its legacy cast to trn2's E4M3 (nl.float8_e4m3) at the kernel boundary (UNSAFE_FP8FNCAST; otherwise it refuses
 +# the tensor): the same bits, and the same values for every code of at most 240 in magnitude (the expert codes are at
 +# most 192) -- the kernel-boundary twin of the compiler option the FP8 graphs take (ops/mimo_v2/fp8_linear.
-+# compiler_args, D-P2-LN-03; D-P2-EX-05).
++# compiler_args).
 +RANK_RUNTIME_ENV = {"UNSAFE_FP8FNCAST": "1"}
 +# torch-neuronx's NEFF cache lock wait (seconds). A rank that waits longer than the lock's timeout for another rank's
-+# compile breaks the lock and compiles the same graph itself; 64 ranks doing so ran the host out of memory (P2
-+# p2-full-num r1, D-P2-FN-04, D-P2-ORCH-11 (2)). The FP8 prefill graphs compile for more than 20 minutes, so every rank
-+# waits up to 4 hours unless the launch sets its own value (models/kimi_k3/launch.py does the same, GAP-FN-LOCK-TIMEOUT).
++# compile breaks the lock and compiles the same graph itself; 64 ranks doing so ran the host out of memory.
++# The FP8 prefill graphs compile for more than 20 minutes, so every rank
++# waits up to 4 hours unless the launch sets its own value (models/kimi_k3/launch.py does the same).
 +NEFF_CACHE_LOCK_TIMEOUT_ENV = "TORCH_NEURONX_NEFF_CACHE_LOCK_TIMEOUT"
 +NEFF_CACHE_LOCK_TIMEOUT_S = "14400"
 +
@@ -833,13 +856,13 @@ index 0000000..9780356
 +    return True
 diff --git a/sglang_neuron/models/mimo_v2/model.py b/sglang_neuron/models/mimo_v2/model.py
 new file mode 100644
-index 0000000..eda17f0
+index 0000000..5bef7d7
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/model.py
-@@ -0,0 +1,491 @@
+@@ -0,0 +1,589 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""MiMo-V2's text backbone as the runtime's role graphs: one class serves the prefill graph (one request's chunk per
-+forward) and the decode graph (one token per row), on attention TP with the routed experts over EP = TP (P1-T13).
++forward) and the decode graph (one token per row), on attention TP with the routed experts over EP = TP.
 +
 +The dtype path is GPU SGLang 43881a7's on H200 with the checkpoint's FP8 linear layers (P2: the control group
 +control_fp8 = refgen ref_gpu_emu.py gpu_emu_w128, prefill_then_decode, computes the same steps on a CPU):
@@ -851,21 +874,26 @@ index 0000000..eda17f0
 +  the FP8 block weights of this rank's query head and KV head in trn2's encoding, models/mimo_v2/weights.py and
 +  fp8_codec.py; FP32 accumulation, bfloat16 out); the partial RoPE on SGLang's bfloat16 path (models/mimo_v2/rope.py,
 +  the cos / sin cache computed on the host as SGLang computes it, one table per theta in the graph's RopeTables, which
-+  every layer reads and the host shares between the prefill and decode graphs, D-P3-PRE-01); the MiMo attention kernels over the paged cache
++  every layer reads and the host shares between the prefill and decode graphs); the MiMo attention kernels over the paged cache
 +  (ops/mimo_v2/attention.py: full-attention layers the whole context, sliding layers a 128-key window and a per-head
 +  sink); o_proj (attention_value_scale folded in at load) as a bfloat16 partial of this rank's head, summed over the
-+  ranks in FP32 and rounded once to bfloat16 (D-P1-PL-02(5): the GPU's reduce is an FP32 accumulation);
++  ranks in FP32 and rounded once to bfloat16 (the GPU's reduce is an FP32 accumulation);
 +* layer 0's dense SwiGLU in FP8 (ops/mimo_v2/fp8_linear.fp8_dense_mlp, this rank's 256 intermediate columns) and the
 +  other layers' MoE:
 +  the sigmoid router on every rank (models/mimo_v2/routing.py: FP32 logits, the bias-corrected top-8 in the GPU's
 +  slot order, the normalized unbiased weights), this rank's 4 experts (ops/mimo_v2/moe_experts.py: moe_cte
-+  shard_on_i_hybrid on a prefill, moe_tkg on a decode; FP8 codes with one scale per output row, P2-T11, or bfloat16
++  shard_on_i_hybrid on a prefill, moe_tkg on a decode; FP8 codes with one scale per output row, or bfloat16
 +  in a layer the expert fallback list names), each a bfloat16 partial summed over the ranks in FP32;
 +* the final RMSNorm (after the last residual add) on the sampled rows and the vocabulary-sharded LM head, bfloat16.
 +
++A prefill chunk of PREFILL_SP_MIN_ROWS rows or more runs sequence parallel (prefill_sp): the embedding, the norms, the
++residual and the router on this rank's T / tp rows, a bfloat16 all-gather before attention and the experts, their
++partials summed in FP32 by a reduce-scatter and rounded once to bfloat16; each row's arithmetic is the one above, the
++order of the sums over the ranks is the collective's.
++
 +Under SGLANG_NEURON_MIMO_TAPS (models/mimo_v2/taps.py) the graph returns ``{"logits": ..., "aux": {...}}``: the router
 +record of every MoE layer (logits, sigmoid scores, top-8 slots and weights) and, on the sampled layers, every op's
-+input and output (and the FP8 layers' activation codes and scales, D-P2-PL-09); graph_runner hands ``aux`` to the
++input and output (and the FP8 layers' activation codes and scales); graph_runner hands ``aux`` to the
 +taps sink and samples ``logits`` as it would the plain output.
 +"""
 +
@@ -878,6 +906,7 @@ index 0000000..eda17f0
 +from sglang_neuron.layers import ColumnParallelLinear
 +from sglang_neuron.layers.embedding import VocabDimShardedEmbedding
 +from sglang_neuron.mem_cache.kv_cache import KVSpec, LayerSpec
++from sglang_neuron.models.mimo_v2 import launch as mimo_launch
 +from sglang_neuron.models.mimo_v2 import rope, routing
 +from sglang_neuron.models.mimo_v2 import weights as mimo_weights
 +from sglang_neuron.models.mimo_v2.config import MOE, MiMoV2Config
@@ -890,7 +919,7 @@ index 0000000..eda17f0
 +from sglang_neuron.utils.weight_loader import set_weight_loader
 +
 +DTYPE = torch.bfloat16
-+# sampled layers of the taps' full mode (D-P1-PL-08): every layer of a short model (L6), else layer 0 (full attention,
++# sampled layers of the taps' full mode: every layer of a short model (L6), else layer 0 (full attention,
 +# dense), 1 (sliding, MoE), 5 (full, MoE), 23 (a middle full layer), 24 (a middle sliding layer) and 47 (the last)
 +FULL_DEPTH_SAMPLED_LAYERS = (0, 1, 5, 23, 24, 47)
 +SHORT_MODEL_LAYERS = 6
@@ -918,16 +947,64 @@ index 0000000..eda17f0
 +
 +
 +def as_fp32(x: torch.Tensor) -> torch.Tensor:
-+    """bfloat16 ``x`` read as FP32 with its bfloat16 rounding kept. The device compiler folds ``y.to(bf16).float()``
++    """bfloat16 ``x`` read as FP32 with its bfloat16 rounding kept. The device compiler folds ``y.to(bf16).float``
 +    of an FP32 ``y`` (an XLA matmul's or an FP32 sum's bfloat16 output read as FP32) back into ``y``; the Veltkamp
-+    rounding (ops/mimo_v2/attention.round_to_bf16, exact on a bfloat16 value) survives it (D-P1-L6-09)."""
++    rounding (ops/mimo_v2/attention.round_to_bf16, exact on a bfloat16 value) survives it."""
 +    return mimo_attention.round_to_bf16(x.to(torch.float32))
 +
 +
 +def fp32_sum(group, partial: torch.Tensor) -> torch.Tensor:
 +    """The sum over ``group`` of every rank's bfloat16 ``partial``, accumulated in FP32 and rounded once to bfloat16
-+    (D-P1-PL-02(5))."""
++   ."""
 +    return neuron_collectives.all_reduce(group, as_fp32(partial)).to(DTYPE)
++
++
++# prefill sequence parallel: a prefill chunk of at least this many rows, a multiple of the attention TP, keeps the norms,
++# the residual and the router on this rank's T / tp rows (rank r: rows r T / tp to (r + 1) T / tp - 1); attention and
++# the experts read every row (a bfloat16 all-gather before them) and their partials are summed onto the rows' owners
++# (fp32_sum_rows: the FP32 sum as a reduce-scatter, one rounding to bfloat16). The rows are the bucket's: a chunk
++# takes the smallest bucket that holds it, so with the buckets 512 ... 8192 a chunk of up to 2048 real tokens (every
++# 8k prefill, the short prompts) runs the plain prefill and one of more than 2048 (the 4096 and 8192 buckets) runs
++# sequence parallel
++PREFILL_SP_MIN_ROWS = 4096
++
++
++def prefill_sp(phase: str, tokens: int, tp: int) -> bool:
++    """Whether a ``phase`` graph of ``tokens`` rows runs sequence parallel over the attention TP ``tp``."""
++    return phase == "prefill" and tp > 1 and tokens >= PREFILL_SP_MIN_ROWS and tokens % tp == 0
++
++
++def fp32_sum_rows(group, partial: torch.Tensor) -> torch.Tensor:
++    """This rank's rows of ``fp32_sum(group, partial)``: every rank's bfloat16 ``partial`` [T, H] summed in FP32 by a
++    reduce-scatter over the rows, rounded once to bfloat16 ([T / tp, H])."""
++    return neuron_collectives.reduce_scatter(group, as_fp32(partial), dim=0).to(DTYPE)
++
++
++def gather_rows(group, local: torch.Tensor) -> torch.Tensor:
++    """Every rank's rows of ``local`` [T / tp, ...] in rank order ([T, ...], the same values); an integer tensor (the
++    router's top-8 slots) travels as FP32, exact for its values."""
++    if local.dtype.is_floating_point:
++        return neuron_collectives.all_gather(group, local, dim=0)
++    return neuron_collectives.all_gather(group, local.to(torch.float32), dim=0).to(local.dtype)
++
++
++def gather_rows_by_sum(group, local: torch.Tensor, rank: torch.Tensor) -> torch.Tensor:
++    """``gather_rows`` as an all-reduce: this rank's rows placed at their offsets, zeros elsewhere, summed over the
++    ranks (each element is one value plus zeros, exact). The taps' records take this form: neuronx-cc fails on the
++    all-gathers of the records of a sequence-parallel prefill graph (an internal error in its tensorizer)."""
++    if not local.dtype.is_floating_point:
++        return gather_rows_by_sum(group, local.to(torch.float32), rank).to(local.dtype)
++    n = local.shape[0]
++    rows = rank.reshape(1).to(torch.int64) * n + torch.arange(n, device=local.device, dtype=torch.int64)
++    full = torch.zeros((n * group.world_size,) + tuple(local.shape[1:]), dtype=local.dtype, device=local.device)
++    return neuron_collectives.all_reduce(group, full.index_copy(0, rows, local))
++
++
++def _gather_taps(group, taps: dict, keys, rank: torch.Tensor) -> None:
++    """Under the taps of a sequence-parallel graph: the full [T, ...] tensors of the per-row records ``keys``."""
++    for key in keys:
++        if key in taps:
++            taps[key] = gather_rows_by_sum(group, taps[key], rank)
 +
 +
 +class RMSNorm(nn.Module):
@@ -969,7 +1046,7 @@ index 0000000..eda17f0
 +    (``cos_<i>`` / ``sin_<i>`` for ``thetas[i]``: full attention, then sliding), as SGLang's cache holds them
 +    (rope.shared_tables, computed on the host). Every layer reads its theta's pair through ``table``; the host points a
 +    second graph's buffers at the first graph's device tensors (sglang_model.share_rope_tables), so one copy is on the
-+    device (D-P3-PRE-01)."""
++    device."""
 +
 +    def __init__(self, thetas, max_positions: int, rotary_dim: int):
 +        super().__init__()
@@ -1008,6 +1085,8 @@ index 0000000..eda17f0
 +        self.attention_sink_bias = nn.Parameter(torch.empty(self.num_heads, dtype=DTYPE)) if kind.sink else None
 +        # the graph's RopeTables pair of this layer's theta (the tables are the graph's, passed to forward)
 +        self.rope_index = int(rope_index)
++        # the prefill qkv_proj as the FP8 block GEMM NKI kernel (launch.qkv_nki; off by default)
++        self.qkv_nki = mimo_launch.qkv_nki()
 +        # bound by bind_kv_cache: K [pages, 1, 128, 192], V [pages, 1, 128, 128] (a sliding layer's window pool)
 +        self.k_cache = None
 +        self.v_cache = None
@@ -1018,13 +1097,16 @@ index 0000000..eda17f0
 +        cos, sin = table_cos.index_select(0, p), table_sin.index_select(0, p)
 +        return rope.apply_rope(q, cos, sin), rope.apply_rope(k, cos, sin)
 +
-+    def forward(self, x, positions, md, phase: str, taps, prefix: str, rope_tables):
++    def forward(self, x, positions, md, phase: str, taps, prefix: str, rope_tables, sp: bool = False, rank=None):
++        """``sp``: ``x`` is this rank's rows (sequence parallel), the output too; ``rank`` the group's rank tensor."""
 +        if self.num_kv_heads != 1:
 +            raise RuntimeError(f"MiMo-V2 layer {self.layer_idx}: {self.num_kv_heads} KV heads on this rank; the attention "
 +                               "kernels take one (check_launch refuses this attention TP)")
++        if sp:
++            x = gather_rows(self.group, x)
 +        tokens = x.shape[0]
 +        xq, xs = mimo_fp8.quant_act(x)
-+        qkv = mimo_fp8.linear_quantized(xq, xs, self.qkv_proj.weight, self.qkv_proj.weight_scale)
++        qkv = mimo_fp8.linear_quantized(xq, xs, self.qkv_proj.weight, self.qkv_proj.weight_scale, nki=self.qkv_nki)
 +        q = qkv[:, :self.num_heads * self.d].reshape(tokens, self.num_heads, self.d)
 +        k = qkv[:, self.num_heads * self.d:self.num_heads * self.d + self.d].reshape(tokens, 1, self.d)
 +        v = qkv[:, self.num_heads * self.d + self.d:].reshape(tokens, 1, self.dv)
@@ -1041,12 +1123,13 @@ index 0000000..eda17f0
 +                scale=self.scale)[0]
 +        out = out.reshape(tokens, self.num_heads * self.dv)
 +        partial = out @ self.o_proj.weight
-+        y = fp32_sum(self.group, partial)
++        y = fp32_sum_rows(self.group, partial) if sp else fp32_sum(self.group, partial)
 +        if taps is not None and prefix is not None:
 +            taps.update({prefix + "qkv.xq": xq, prefix + "qkv.xs": xs, prefix + "qkv.y": qkv,
 +                         prefix + "attn.q": q.reshape(tokens, -1),
 +                         prefix + "attn.k": k.reshape(tokens, -1), prefix + "attn.v": v.reshape(tokens, -1),
-+                         prefix + "attn.o": out, prefix + "o_proj.partial": partial, prefix + "o_proj.y": y})
++                         prefix + "attn.o": out, prefix + "o_proj.partial": partial,
++                         prefix + "o_proj.y": gather_rows_by_sum(self.group, y, rank) if sp else y})
 +        return y
 +
 +
@@ -1064,14 +1147,17 @@ index 0000000..eda17f0
 +        self.down = nn.Parameter(torch.empty(rows, hidden, dtype=mimo_fp8.FP8), requires_grad=False)
 +        self.down_scale = nn.Parameter(torch.empty(rows // block, hidden, dtype=torch.float32), requires_grad=False)
 +
-+    def forward(self, x, rank, real, phase: str, taps, prefix):
++    def forward(self, x, rank, real, phase: str, taps, prefix, sp: bool = False):
 +        record = {} if taps is not None and prefix is not None else None
++        if sp:
++            x = gather_rows(self.group, x)
 +        partial = mimo_fp8.fp8_dense_mlp(x, gate_up=self.gate_up, gate_up_scale=self.gate_up_scale, down=self.down,
 +                                         down_scale=self.down_scale, record=record)
-+        y = fp32_sum(self.group, partial)
++        y = fp32_sum_rows(self.group, partial) if sp else fp32_sum(self.group, partial)
 +        if record is not None:
 +            taps.update({prefix + "mlp." + key: t for key, t in record.items()})
-+            taps.update({prefix + "mlp.partial": partial, prefix + "mlp.y": y})
++            taps.update({prefix + "mlp.partial": partial,
++                         prefix + "mlp.y": gather_rows_by_sum(self.group, y, rank) if sp else y})
 +        return y
 +
 +
@@ -1114,10 +1200,16 @@ index 0000000..eda17f0
 +        self.router = Router(cfg)
 +        self.experts = Experts(cfg, cfg.num_experts // ep, fp8_experts)
 +
-+    def forward(self, x, rank, real, phase: str, taps, prefix, router_prefix):
++    def forward(self, x, rank, real, phase: str, taps, prefix, router_prefix, sp: bool = False):
++        """``sp``: ``x`` is this rank's rows (sequence parallel), routed here; the experts read every row's hidden state
++        and affinities (gathered), and the output is this rank's rows."""
 +        affinities, index, logits, scores = routing.route(as_fp32(x), self.router.weight,
 +                                                          self.router.e_score_correction_bias, self.top_k,
 +                                                          self.norm_topk_prob)
++        local_affinities = affinities
++        if sp:
++            x = gather_rows(self.group, x)
++            affinities = gather_rows(self.group, affinities)
 +        rank_id = rank.reshape(1, 1).to(torch.int32)
 +        experts = self.experts
 +        if experts.fp8 and phase == "decode":
@@ -1134,13 +1226,17 @@ index 0000000..eda17f0
 +        else:
 +            partial = mimo_moe.prefill_experts(x, gate_up=self.experts.gate_up, down=self.experts.down,
 +                                               affinities=affinities, rank_id=rank_id, padding_mask=real)
-+        y = fp32_sum(self.group, partial)
++        y = fp32_sum_rows(self.group, partial) if sp else fp32_sum(self.group, partial)
 +        if taps is not None:
-+            taps.update({router_prefix + "logits": logits, router_prefix + "scores": scores,
-+                         router_prefix + "topk_idx": index, router_prefix + "topk_w": affinities.gather(
-+                             1, index.to(torch.int64))})
++            router = {router_prefix + "logits": logits, router_prefix + "scores": scores,
++                      router_prefix + "topk_idx": index,
++                      router_prefix + "topk_w": local_affinities.gather(1, index.to(torch.int64))}
++            if sp:
++                router = {key: gather_rows_by_sum(self.group, t, rank) for key, t in router.items()}
++            taps.update(router)
 +            if prefix is not None:
-+                taps.update({prefix + "mlp.partial": partial, prefix + "mlp.y": y})
++                taps.update({prefix + "mlp.partial": partial,
++                             prefix + "mlp.y": gather_rows_by_sum(self.group, y, rank) if sp else y})
 +        return y
 +
 +
@@ -1154,9 +1250,10 @@ index 0000000..eda17f0
 +        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
 +        self.mlp = MoE(cfg, ep, fp8_experts) if cfg.mlp_kinds[layer_idx] == MOE else DenseMLP(cfg, tp)
 +
-+    def forward(self, h, res, positions, md, rank, real, phase: str, taps, sampled: bool, rope_tables):
++    def forward(self, h, res, positions, md, rank, real, phase: str, taps, sampled: bool, rope_tables,
++                sp: bool = False):
 +        """(this layer's MLP output, the residual after its attention): the next layer, or the final norm, adds the
-+        two (SGLang's fused_add_rmsnorm)."""
++        two (SGLang's fused_add_rmsnorm). ``sp``: ``h``, ``res`` and the outputs are this rank's rows."""
 +        li = self.layer_idx
 +        prefix = f"L{li:02d}." if sampled else None
 +        res_in = res
@@ -1171,16 +1268,19 @@ index 0000000..eda17f0
 +            if res_in is not None:
 +                taps[prefix + "ln1.res"] = res_in
 +            taps[prefix + "ln1.y"] = x
-+        a = self.self_attn(x, positions, md, phase, taps, prefix, rope_tables)
++        a = self.self_attn(x, positions, md, phase, taps, prefix, rope_tables, sp, rank)
 +        s = as_fp32(a) + as_fp32(res)
 +        res = s.to(DTYPE)
 +        x = self.post_attention_layernorm(s)
 +        if taps is not None and prefix is not None:
 +            taps[prefix + "ln2.y"] = x
++            if sp:
++                _gather_taps(self.self_attn.group, taps, [prefix + k for k in ("ln1.h", "ln1.res", "ln1.y", "ln2.y")],
++                             rank)
 +        if isinstance(self.mlp, MoE):
-+            m = self.mlp(x, rank, real, phase, taps, prefix, f"L{li:02d}.router.")
++            m = self.mlp(x, rank, real, phase, taps, prefix, f"L{li:02d}.router.", sp)
 +        else:
-+            m = self.mlp(x, rank, real, phase, taps, prefix)
++            m = self.mlp(x, rank, real, phase, taps, prefix, sp)
 +        return m, res
 +
 +
@@ -1189,7 +1289,7 @@ index 0000000..eda17f0
 +    with the logits (SGLANG_NEURON_MIMO_TAPS; models/mimo_v2/taps.py). ``max_positions``: the positions the RoPE cache
 +    covers (the host passes the launch's context length).
 +
-+    The optional outputs and inputs (P3-T04, D-P3-PRE-06; tasks.json conventions.graph_interface), compile-time
++    The optional outputs and inputs (tasks.json conventions.graph_interface), compile-time
 +    switches, all off by default (the graph is then the plain one: same computation, same signature, logits only):
 +      ``final_hidden``  return ``final_hidden`` [T, H] BF16, the final RMSNorm of every forward row (the MTP heads'
 +                        input, GPU SGLang's hidden_states after the norm); the sampled rows' logits keep their own norm
@@ -1231,10 +1331,10 @@ index 0000000..eda17f0
 +        self.tp_rank = int(group.rank_in_group)
 +        self.embed_tokens = VocabDimShardedEmbedding(cfg.vocab_size, cfg.hidden_size, dtype=DTYPE,
 +                                                     tp_group=group.device_group)
-+        # one RoPE table per theta (full attention, sliding), shared by every layer (D-P3-PRE-01)
++        # one RoPE table per theta (full attention, sliding), shared by every layer
 +        thetas = (cfg.full.rope_theta, cfg.sliding.rope_theta)
 +        self.rope_tables = RopeTables(thetas, max_positions, cfg.rotary_dim)
-+        # the MoE layers with bfloat16 experts (the expert fallback list; the others FP8 rows, P2-T11)
++        # the MoE layers with bfloat16 experts (the expert fallback list; the others FP8 rows)
 +        fallback = mimo_weights.expert_fallback_layers()
 +        self.layers = nn.ModuleList([
 +            DecoderLayer(cfg, i, tp, ep, thetas.index(cfg.attention(i).rope_theta), fp8_experts=i not in fallback)
@@ -1263,30 +1363,51 @@ index 0000000..eda17f0
 +    def forward(self, input_ids, positions, attn_metadata, sampling_positions, rank, next_ids=None, mm_rows=None,
 +                enc_cache=None):
 +        taps = {} if self.taps else None
-+        h = self.embed_tokens(input_ids, scatter_tokens=False, rank=rank)
++        tokens = input_ids.reshape(-1).shape[0]
++        sp = prefill_sp(self.phase, tokens, self.tp_size)
++        group = self.lm_head_tp_group
++        n = tokens // self.tp_size
++        h = self.embed_tokens(input_ids, scatter_tokens=sp, rank=rank)
 +        if self.mm_rows:
 +            if mm_rows is None or enc_cache is None:
 +                raise ValueError("a multimodal MiMo-V2 graph takes mm_rows and enc_cache")
 +            rows = mm_rows.reshape(-1).to(torch.int64)
++            if sp:
++                # this rank's rows r T / tp ... (r + 1) T / tp - 1
++                rows = rows.index_select(0, rank.reshape(1).to(torch.int64) * n
++                                         + torch.arange(n, device=rows.device, dtype=torch.int64))
 +            h = torch.where((rows >= 0).unsqueeze(1), enc_cache.index_select(0, rows.clamp(min=0)).to(h.dtype), h)
 +        real = None
 +        if self.phase == "prefill":
 +            # a prefill chunk's real tokens are those up to the sampled one (the runtime pads after them)
-+            real = (torch.arange(h.shape[0], device=h.device, dtype=torch.int64)
++            real = (torch.arange(tokens, device=h.device, dtype=torch.int64)
 +                    <= sampling_positions.reshape(1).to(torch.int64))
 +        res = None
 +        captured = {}
 +        for layer in self.layers:
 +            h, res = layer(h, res, positions, attn_metadata[layer.self_attn.name], rank, real, self.phase, taps,
-+                           layer.layer_idx in self.sampled, self.rope_tables)
++                           layer.layer_idx in self.sampled, self.rope_tables, sp)
 +            if layer.layer_idx in self.aux_layers:
 +                # the residual stream after this layer: the next layer's input sum (DecoderLayer.forward), to BF16
 +                captured[layer.layer_idx] = (as_fp32(h) + as_fp32(res)).to(DTYPE)
++                if sp:
++                    captured[layer.layer_idx] = gather_rows(group, captured[layer.layer_idx])
 +        s = as_fp32(h) + as_fp32(res)
-+        logits = self.lm_head(self.norm(s.index_select(0, sampling_positions)))
++        if sp:
++            # the sampled row from its owner: every other rank adds zeros (an exact FP32 sum)
++            local = sampling_positions.reshape(-1).to(torch.int64) - rank.reshape(1).to(torch.int64) * n
++            mine = (local >= 0) & (local < n)
++            picked = s.index_select(0, local.clamp(0, n - 1))
++            picked = neuron_collectives.all_reduce(group, torch.where(mine.unsqueeze(1), picked,
++                                                                      torch.zeros_like(picked)))
++        else:
++            picked = s.index_select(0, sampling_positions)
++        logits = self.lm_head(self.norm(picked))
 +        out = {}
 +        if self.final_hidden or self.prompt_lp:
 +            normed = self.norm(s)
++            if sp:
++                normed = gather_rows(group, normed)
 +            if self.final_hidden:
 +                out["final_hidden"] = normed
 +            if self.prompt_lp:
@@ -1296,7 +1417,7 @@ index 0000000..eda17f0
 +
 +                # this rank's vocabulary shard of every row: the device sampler's LM head (no gather), and under the
 +                # host sampler (a gathering LM head, the L6 -plp configs) the same matmul without the gather
-+                # (D-P3-API-01 (3)); the sampled rows' logits above are unchanged either way
++                # the sampled rows' logits above are unchanged either way
 +                row_logits = self.lm_head.forward_shard(normed) if self.lm_head.gather_output else self.lm_head(normed)
 +                out["row_logits_p"] = row_logits
 +                out["prompt_logprobs"] = prompt_logprobs.pack(row_logits, next_ids, self.prompt_lp,
@@ -1330,12 +1451,12 @@ index 0000000..eda17f0
 +        self.load_state_dict(state, strict=False, assign=True)
 diff --git a/sglang_neuron/models/mimo_v2/rlg_sink.py b/sglang_neuron/models/mimo_v2/rlg_sink.py
 new file mode 100644
-index 0000000..23e3fed
+index 0000000..5fa2950
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/rlg_sink.py
 @@ -0,0 +1,184 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""MiMo-V2's row-logits sink (SGLANG_NEURON_MIMO_RLG_DIR; P3-T04, D-P3-PRE-06): a test session's record of the logits
++"""MiMo-V2's row-logits sink (SGLANG_NEURON_MIMO_RLG_DIR): a test session's record of the logits
 +the device sampler read, row for row, beside what it sampled and the sampler inputs it was given.
 +
 +The device sampler's result holds ``row_logits_s``, the very logits tensor the sampler reads (MiMoSampledExecution); it
@@ -1346,7 +1467,7 @@ index 0000000..23e3fed
 +sampler step (a Tensor output) writes the gathered logits of its selected rows from rank 0 (method A's penalties
 +check). The sink only reads and writes: the step's tokens and outputs are not touched.
 +
-+REQUEST (json, written atomically by the client before the request, as the taps' REQUEST, tools/p1num/TAPS_FORMAT.md):
++REQUEST (json, written atomically by the client before the request, as the taps' REQUEST):
 +  tag          the record's directory name
 +  rid          the client's request id (recorded; the sink serves one request in flight at a time)
 +  positions    optional list: only rows at these positions (default: every real row)
@@ -1520,7 +1641,7 @@ index 0000000..23e3fed
 +    return sink
 diff --git a/sglang_neuron/models/mimo_v2/rope.py b/sglang_neuron/models/mimo_v2/rope.py
 new file mode 100644
-index 0000000..23e58ce
+index 0000000..e85e627
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/rope.py
 @@ -0,0 +1,164 @@
@@ -1536,11 +1657,11 @@ index 0000000..23e58ce
 +rounded to bfloat16 (kernels/jit/csrc/elementwise/pos_enc.cuh:17-44). RoPE runs before the attention kernels, which
 +take the rotated Q and K (the attention kernels' contract).
 +
-+The cos / sin table (D-P2-ORCH-05, D-P2-ORCH-15, D-P3-PRE-01): the angles are SGLang's, FP32 ``inv_freq`` and FP32
++The cos / sin table: the angles are SGLang's, FP32 ``inv_freq`` and FP32
 +``position x inv_freq`` (torch, unchanged); cos and sin are evaluated by numpy in FP64 at those FP32 angles and rounded
 +once to FP32 (then to bfloat16). torch's trigonometric functions are not used: its FP32 cos / sin can be wrong on a
 +process's first call (2026-11: about 1 process in 30-60, errors up to 1.5e-4), and its FP64 path was seen refusing a
-+table too (p2-gv-eq-s0). The table is checked in the same process against an independent evaluation, Python's
++table too. The table is checked in the same process against an independent evaluation, Python's
 +``math.cos`` / ``math.sin`` (the C library) of every angle rounded to FP32: an entry may differ by at most one FP32 ulp
 +(the two libraries need not round alike); an entry further off is evaluated again by numpy and compared again, and only
 +a value still further off fails the build (``RuntimeError`` naming the entry). The check runs in blocks of at most
@@ -1690,7 +1811,7 @@ index 0000000..23e58ce
 +        return apply_rope(q, cos, sin), apply_rope(k, cos, sin)
 diff --git a/sglang_neuron/models/mimo_v2/routing.py b/sglang_neuron/models/mimo_v2/routing.py
 new file mode 100644
-index 0000000..014d6f6
+index 0000000..6d64772
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/routing.py
 @@ -0,0 +1,67 @@
@@ -1702,10 +1823,10 @@ index 0000000..014d6f6
 +* scores: the sigmoid in FP32. On the device it is ``0.5 tanh(0.5 x) + 0.5`` from x = -0.5 up and ``torch.sigmoid``
 +  below: the GPU's Triton router computes ``1 / (1 + exp(-x))`` (moe_fused_gate.py:193); the device's own sigmoid
 +  matches it less well than the tanh form at middle scores, the tanh form less well near score 0, where its error is
-+  an ulp of 1 (decisions D-P1-AT-01, D-P1-AT-09, D-P1-ORCH-08, D-P1-L6-09);
++  an ulp of 1;
 +* selection: the top 8 of the scores plus e_score_correction_bias (FP32), in the GPU's slot order -- slot j holds the
 +  expert with the j-th largest biased score, the smaller expert index winning a tie (_router_triton_kernel,
-+  moe_fused_gate.py:265-279; D-P1-AT-10, D-P1-ORCH-09). Written as eight static max / tie-min steps, so the result
++  moe_fused_gate.py:265-279). Written as eight static max / tie-min steps, so the result
 +  does not depend on a backend's topk tie order;
 +* weights: the selected experts' unbiased scores over their sum plus 1e-20 (norm_topk_prob), in slot order.
 +
@@ -1725,12 +1846,12 @@ index 0000000..014d6f6
 +    return torch.matmul(x.to(torch.bfloat16).float(), weight.to(torch.bfloat16).float().t())
 +
 +
-+# the logit below which the device sigmoid is torch.sigmoid instead of the tanh form (D-P1-L6-09)
++# the logit below which the device sigmoid is torch.sigmoid instead of the tanh form
 +SIGMOID_SPLIT = -0.5
 +
 +
 +def sigmoid(logits: torch.Tensor) -> torch.Tensor:
-+    """The device's FP32 sigmoid (D-P1-AT-09 as revised by D-P1-L6-09)."""
++    """The device's FP32 sigmoid."""
 +    return torch.where(logits >= SIGMOID_SPLIT, 0.5 * torch.tanh(0.5 * logits) + 0.5, torch.sigmoid(logits))
 +
 +
@@ -1763,10 +1884,10 @@ index 0000000..014d6f6
 +    return affinities, index.to(torch.int32), logits, scores
 diff --git a/sglang_neuron/models/mimo_v2/sglang_model.py b/sglang_neuron/models/mimo_v2/sglang_model.py
 new file mode 100644
-index 0000000..3541fe1
+index 0000000..333c3b0
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/sglang_model.py
-@@ -0,0 +1,769 @@
+@@ -0,0 +1,771 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""MiMoV2ForCausalLM: the host SGLang builds for a MiMo-V2 checkpoint (models/host.py).
 +
@@ -1778,19 +1899,19 @@ index 0000000..3541fe1
 +
 +``load_weights`` is ModelHost's flow (the first graph reads this rank's shards, the other shares its device
 +parameters) with one step more: before the other graph's buffers go to the device, its RoPE tables are pointed at the
-+first graph's device tensors (``share_rope_tables``), so the two graphs hold one copy (D-P3-PRE-01).
++first graph's device tensors (``share_rope_tables``), so the two graphs hold one copy.
 +
 +``build_graph`` returns the role graph of models/mimo_v2/model.py; under SGLANG_NEURON_MIMO_TAPS it registers the taps
 +sink (models/mimo_v2/taps.py) and the graph returns its aux record beside the logits; under SGLANG_NEURON_MIMO_RLG_DIR
 +it registers the row-logits sink (models/mimo_v2/rlg_sink.py, a test session's record of the sampler's input logits);
-+under SGLANG_NEURON_MIMO_PROMPT_LP=<k> the prefill graph also returns the prompt logprobs at width k (D-P3-API-01).
++under SGLANG_NEURON_MIMO_PROMPT_LP=<k> the prefill graph also returns the prompt logprobs at width k.
 +With the device sampler each graph runs in ``MiMoSampledExecution``: host.SampledExecution's three sampler modes, the
 +result a dict that also holds ``row_logits_s``, the very logits tensor the sampler reads (a DEVICE_ONLY output that
-+graph_runner keeps on the device, D-P3-PRE-06), and the graph's optional outputs. After each graph family's
++graph_runner keeps on the device), and the graph's optional outputs. After each graph family's
 +warm-up every rank logs its own free HBM (``neuron_after_warmup``), the plugin's ``avail mem`` reading of this rank
 +alone (the SGLang log line reports the minimum over the ranks).
 +
-+Under ``--speculative-algorithm EAGLE`` (MTP, P3-T29, D-P3-MTP-01) both graphs return the final-norm hidden states and
++Under ``--speculative-algorithm EAGLE`` (MTP) both graphs return the final-norm hidden states and
 +each execution runs the checkpoint's first k MTP layers (models/mimo_v2/mtp.py) after the sampler, in the same program:
 +a prefill chunk's drafts for its sampled row (``spec_drafts`` [1, k]); a decode step is a verify of ``S = k + 1`` rows
 +a request (``spec_valid`` [B, S] marks the real draft rows; ``spec_worker.MIMO_PAUSE_BATCH`` requests or more run graphs
@@ -1798,9 +1919,9 @@ index 0000000..3541fe1
 +its next drafts (``spec_drafts`` [B, k]) and next bonus token (``spec_bonus``), by models/mimo_v2/spec_math.py. The MTP
 +layers' KV caches are allocated beside the pool's (``bind_kv_cache``), their weights loaded after the text backbone's;
 +the speculative worker is models/mimo_v2/spec_worker.py. SGLANG_NEURON_MIMO_HBM_RESERVE_GIB (a benchmark switch,
-+D-P3-PLAN-37) holds that many GiB of device memory on every rank from the end of the weight load, before any warm-up.
++the development notes) holds that many GiB of device memory on every rank from the end of the weight load, before any warm-up.
 +
-+Under ``--speculative-algorithm DFLASH`` (P3-T34, D-P3-DFL-01) both graphs return the residual stream after the DFlash
++Under ``--speculative-algorithm DFLASH`` both graphs return the residual stream after the DFlash
 +draft's target layers (``aux_hidden``) and each execution runs the checkpoint's DFlash draft (models/mimo_v2/dflash.py)
 +in the same program: a decode step of ``S = 8`` rows a request first drafts the block's 7 tokens from its bonus token
 +(row 0's input) and the DFlash KV, verifies ``[bonus, d1 .. d7]`` through the graph and the sampler (``spec_accept``,
@@ -1809,7 +1930,7 @@ index 0000000..3541fe1
 +budgets no draft KV pool (``draft_kv_in_model_pools``); the weights load after the text backbone's from the checkpoint's
 +dflash/ folder, its mask_embedding.pt with them; the worker is the EAGLE worker's (spec_worker.py).
 +
-+Under ``--enable-multimodal`` (P3-T36, D-P3-MM-01) the prefill graph takes ``mm_rows`` and the device encoder cache
++Under ``--enable-multimodal`` the prefill graph takes ``mm_rows`` and the device encoder cache
 +(model.MiMoV2Graph ``mm_rows``), and the host holds models/mimo_v2/encoder_cache.Encoders: the vision tower and the two
 +audio towers on the device, loaded after the backbone, their graphs warmed after the prefill family; the runtimes are
 +encoder_cache.runtime_class's, whose prefill encodes what the chunk needs and passes its rows. ``pad_input_ids`` is
@@ -1837,14 +1958,14 @@ index 0000000..3541fe1
 +# input logits of the rows its REQUEST file selects (a test session's switch: it adds reads, never changes a token)
 +RLG_DIR_ENV = "SGLANG_NEURON_MIMO_RLG_DIR"
 +# SGLANG_NEURON_MIMO_HBM_RESERVE_GIB: GiB of device memory each rank holds from the end of its weight load, before the
-+# warm-ups (D-P3-PLAN-37: the 1m profile's HBM headroom test; a benchmark switch, unset: nothing held)
++# warm-ups (the 1m profile's HBM headroom test; a benchmark switch, unset: nothing held)
 +HBM_RESERVE_ENV = "SGLANG_NEURON_MIMO_HBM_RESERVE_GIB"
 +# SGLANG_NEURON_MIMO_FINAL_HIDDEN=1: both graphs return the final-norm hidden states (a DEVICE_ONLY output) without
-+# speculative decoding, as an EAGLE launch's do (P3-T32 p3-mtp-lw: the -fh lightweight configs test that output alone)
++# speculative decoding, as an EAGLE launch's do
 +FINAL_HIDDEN_ENV = "SGLANG_NEURON_MIMO_FINAL_HIDDEN"
 +# SGLANG_NEURON_MIMO_AUX_LAYERS=<i,j,...>: both graphs return the residual stream after those layers (aux_hidden, a
-+# DEVICE_ONLY output) without speculative decoding, as a DFLASH launch's do (P3-T35 p3-dfl-lw: the -aux lightweight
-+# configs test that output alone); under DFLASH it must be unset or the draft's target layers
++# DEVICE_ONLY output) without speculative decoding, as a DFLASH launch's do
++# (used to check that output alone); under DFLASH it must be unset or the draft's target layers
 +AUX_LAYERS_ENV = "SGLANG_NEURON_MIMO_AUX_LAYERS"
 +# SGLANG_NEURON_MIMO_MM_GRAPH=1: the prefill graph takes mm_rows and a zero encoder cache without the towers (the -mm
 +# lightweight L6 configs test that graph input alone, mm_rows all -1); a multimodal launch must leave it unset
@@ -2002,9 +2123,9 @@ index 0000000..3541fe1
 +    this rank's vocabulary shard of the sampled rows) whose values the sampler reads, and the graph's optional outputs
 +    (model.MiMoV2Graph).
 +
-+    The sampler reads the BF16 logits as FP32 through ``model.as_fp32`` (D-P3-PRE-10): a plain ``.float()`` of the LM
-+    head's BF16 output is folded by the device compiler back into the matmul's unrounded FP32 result (D-P1-L6-09), so
-+    the sampler would read values the exported row_logits_s does not hold (p3-pre-ifdev: greedy logprobs 1.2e-3 off
++    The sampler reads the BF16 logits as FP32 through ``model.as_fp32``: a plain ``.float`` of the LM
++    head's BF16 output is folded by the device compiler back into the matmul's unrounded FP32 result, so
++    the sampler would read values the exported row_logits_s does not hold (measured: greedy logprobs 1.2e-3 off
 +    the BF16 row). The rounding is exact on a BF16 value: the sampler reads row_logits_s's values, as GPU SGLang's
 +    sampler reads its BF16 logits.
 +
@@ -2027,7 +2148,7 @@ index 0000000..3541fe1
 +            if spec_valid is None:
 +                raise ValueError("a DFlash decode graph takes spec_valid [B, S]")
 +            if spec_valid.shape[1] > 1:
-+                # the block's drafts first; the graph verifies [bonus, d1 .. d7] (D-P3-DFL-01 (2))
++                # the block's drafts first; the graph verifies [bonus, d1 .. d7]
 +                kwargs["input_ids"], drafts = self._dflash_verify_ids(kwargs, spec_valid.shape[1], rank)
 +        if self.mode == "greedy":
 +            logits, extra = _split_graph_output(self.model_graph(**kwargs))
@@ -2073,7 +2194,7 @@ index 0000000..3541fe1
 +
 +
 +    def _draft(self, kwargs, tokens, hidden, spec_valid, rank) -> dict:
-+        """The MTP layers after the sampler (D-P3-MTP-01): a prefill chunk drafts from its sampled row, each row's next
++        """The MTP layers after the sampler: a prefill chunk drafts from its sampled row, each row's next
 +        token being the next prompt token and the sampled row's the sampled token; a decode step is a verify, whose
 +        accepted run each request's drafts continue from."""
 +        from sglang_neuron.models.mimo_v2 import model, mtp, spec_math
@@ -2115,6 +2236,8 @@ index 0000000..3541fe1
 +    name = mimo.NAME
 +    # the prefill attention is the MiMo kernel (ops/mimo_v2/attention.py), not the segmented kernel
 +    segmented_prefill = False
++    # the prefill writes its KV by whole pages (attention.write_kv_pages); graph_runner checks each chunk's slots
++    prefill_kv_pages = True
 +    # EAGLE (MTP, __init__): the drafter, its KV caches, the HBM reserve switch's tensor; none without speculative decoding
 +    drafter = None
 +    spec_steps = 0
@@ -2250,10 +2373,10 @@ index 0000000..3541fe1
 +            self._rlg_installed = True
 +        from sglang_neuron.models.mimo_v2 import launch
 +
-+        # SGLANG_NEURON_MIMO_PROMPT_LP: the prefill graph also returns the prompt logprobs (D-P3-API-01; the decode
++        # SGLANG_NEURON_MIMO_PROMPT_LP: the prefill graph also returns the prompt logprobs (the decode
 +        # graph takes no prompt_lp); unset, the graph is built as before
 +        width = launch.prompt_lp_width()
-+        # EAGLE (MTP): the MTP layers read every row's final-norm hidden states (D-P3-MTP-01); SGLANG_NEURON_MIMO_FINAL_HIDDEN
++        # EAGLE (MTP): the MTP layers read every row's final-norm hidden states; SGLANG_NEURON_MIMO_FINAL_HIDDEN
 +        # opens the same output without speculation
 +        options = {"final_hidden": True} if speculative_steps() or final_hidden_switch() else {}
 +        path = dflash_path()
@@ -2261,7 +2384,7 @@ index 0000000..3541fe1
 +        if path:
 +            from sglang_neuron.models.mimo_v2 import dflash
 +
-+            # DFLASH: the residual stream after the draft's target layers (D-P3-DFL-01 (2))
++            # DFLASH: the residual stream after the draft's target layers
 +            options["aux_layers"] = dflash.dflash_config(path).target_layer_ids
 +            if aux and aux != tuple(options["aux_layers"]):
 +                raise ValueError(f"{AUX_LAYERS_ENV}={','.join(map(str, aux))}: a DFLASH launch's graphs capture the "
@@ -2441,7 +2564,7 @@ index 0000000..3541fe1
 +
 +
 +def reserve_hbm(environ=os.environ):
-+    """SGLANG_NEURON_MIMO_HBM_RESERVE_GIB (D-P3-PLAN-37): device tensors of that many GiB in all (pieces of at most
++    """SGLANG_NEURON_MIMO_HBM_RESERVE_GIB: device tensors of that many GiB in all (pieces of at most
 +    1 GiB) this rank holds for the server's life, allocated after the weights and before any warm-up; None when the
 +    variable is unset or 0."""
 +    raw = str(environ.get(HBM_RESERVE_ENV, "") or "").strip()
@@ -2459,7 +2582,7 @@ index 0000000..3541fe1
 +    from sglang_neuron.model_executor.runtime_init import neuron_device
 +
 +    nbytes = int(gib * 2 ** 30)
-+    # in pieces of at most 1 GiB: one device tensor of 2^32 bytes fails to allocate (GAP-MTP-RESERVE-2G32, D-P3-MTP-10)
++    # in pieces of at most 1 GiB: one device tensor of 2^32 bytes fails to allocate
 +    piece = 2 ** 30
 +    held = [torch.zeros(min(piece, nbytes - s), dtype=torch.uint8, device=neuron_device())
 +            for s in range(0, nbytes, piece)]
@@ -2538,16 +2661,16 @@ index 0000000..3541fe1
 +EntryClass = [MiMoV2ForCausalLM]
 diff --git a/sglang_neuron/models/mimo_v2/taps.py b/sglang_neuron/models/mimo_v2/taps.py
 new file mode 100644
-index 0000000..2b802c9
+index 0000000..9cf08e3
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/taps.py
 @@ -0,0 +1,192 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""SGLANG_NEURON_MIMO_TAPS=<dir>: the numerical-test record of a MiMo-V2 server (P1-T13; D-P1-PL-17, D-P1-PL-34).
++"""SGLANG_NEURON_MIMO_TAPS=<dir>: the numerical-test record of a MiMo-V2 server.
 +
 +Under the knob the graphs return ``{"logits", "aux"}`` (models/mimo_v2/model.py) and graph_runner hands every step's
 +``aux`` to the sink registered here (``graph_runner.set_aux_output_sink``) before it samples the logits. The sink
-+follows the REQUEST protocol of the test client (LOCAL_ROOT tools/p1num/TAPS_FORMAT.md):
++follows the test client's REQUEST protocol:
 +
 +* before each request the client writes ``<dir>/REQUEST`` (tag, mode, expected_last_position, ...); without it the sink
 +  reads nothing back and writes nothing (warm-up, health checks);
@@ -2736,7 +2859,7 @@ index 0000000..2b802c9
 +    return sink
 diff --git a/sglang_neuron/models/mimo_v2/weights.py b/sglang_neuron/models/mimo_v2/weights.py
 new file mode 100644
-index 0000000..32ce202
+index 0000000..80fb77b
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/weights.py
 @@ -0,0 +1,532 @@
@@ -2748,14 +2871,14 @@ index 0000000..32ce202
 +evaluated on the host for any rank (the CPU reference shards) and is the loader the graphs attach
 +(``SafetensorsWeightLoader``). The graphs compute
 +
-+* the FP8 linear layers (the fused qkv_proj, layer 0's dense MLP) in FP8 (P2-T08, ops/mimo_v2/fp8_linear.py): the
++* the FP8 linear layers (the fused qkv_proj, layer 0's dense MLP) in FP8 (ops/mimo_v2/fp8_linear.py): the
 +  rank's E4M3 codes in trn2's encoding (models/mimo_v2/fp8_codec.py: per checkpoint 128 x 128 block, a block whose
-+  largest |code| exceeds 240 halved and its scale doubled, D-P2-ORCH-01) and their block scales expanded to one FP32
++  largest |code| exceeds 240 halved and its scale doubled) and their block scales expanded to one FP32
 +  scale per output column and 128-wide K block ([K / 128, N]); the P1 bfloat16 transforms (``_qkv``,
 +  ``_dense_gate_up``, ``_dense_down``: E4M3 codes times their block scales, the product formed in FP64 (exact) and
-+  rounded once to bfloat16, nearest-even) are kept for the BF16 path (D-P2-PL-27 (2)) and the P1 tests;
++  rounded once to bfloat16, nearest-even) are kept for the BF16 path and the P1 tests;
 +* MXFP4 experts (E2M1 pairs in uint8, low nibble the even element, an E8M0 scale per 32) re-encoded at load to FP8
-+  E4M3 codes with one power-of-two FP32 scale per output row (P2-T11, fp8_codec.encode_expert_rows: every element
++  E4M3 codes with one power-of-two FP32 scale per output row (fp8_codec.encode_expert_rows: every element
 +  checked exact, a tensor that is not refused); a layer the fallback list (``EXPERT_FP8_FALLBACK``, keyed by the
 +  checkpoint revision) names keeps the P1 bfloat16 experts (``_experts_gate_up`` / ``_experts_down``: exact in
 +  bfloat16, and checked to be), which the P1 tests also read;
@@ -2795,7 +2918,7 @@ index 0000000..32ce202
 +E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 +BF16_MIN_NORMAL = 2.0 ** -126
 +EXCLUDED_PREFIXES = ("model.mtp.", "visual.", "audio_encoder.", "speech_embeddings.")
-+# the expert tensors that do not re-encode exactly to FP8 rows (D-P2-PL-07): their layers keep bfloat16 experts
++# the expert tensors that do not re-encode exactly to FP8 rows: their layers keep bfloat16 experts
 +EXPERT_FP8_FALLBACK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "expert_fp8_fallback.json")
 +_EXPERT_KEY = re.compile(r"^model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$")
 +
@@ -3100,7 +3223,7 @@ index 0000000..32ce202
 +
 +def expert_fallback_layers(path: str = None) -> frozenset:
 +    """The MoE layers whose experts stay bfloat16: those of the tensors the fallback list names (``{"revision": ...,
-+    "tensors": [checkpoint weight keys]}``; D-P2-PL-07: a layer falls back whole). Every other expert tensor is
++    "tensors": [checkpoint weight keys]}``: a layer falls back whole). Every other expert tensor is
 +    re-encoded and checked exact at load (fp8_codec.encode_expert_rows refuses one that is not)."""
 +    with open(path or EXPERT_FP8_FALLBACK) as f:
 +        listed = json.load(f)
@@ -3282,7 +3405,7 @@ index 0000000..661566b
 +"""MiMo-V2 NKI kernels (attention with QK head dim 192 / V head dim 128, page 128)."""
 diff --git a/sglang_neuron/nki/mimo_v2/attention_decode_pm.py b/sglang_neuron/nki/mimo_v2/attention_decode_pm.py
 new file mode 100644
-index 0000000..5ca092f
+index 0000000..ff9eea9
 --- /dev/null
 +++ b/sglang_neuron/nki/mimo_v2/attention_decode_pm.py
 @@ -0,0 +1,352 @@
@@ -3290,7 +3413,7 @@ index 0000000..5ca092f
 +"""MiMo-V2 decode attention over the paged KV cache: batched position-major kernel (NKI, T54 rule LL).
 +
 +Ported unchanged from the vLLM-neuron MiMo port (``vllm_neuron/_kernels/mimo_v2/attention_decode_pm.py`` at
-+a1b76a8) for the plugin's 128-token KV page (P1-T10): the block size comes from the cache shape (a ``dyn`` round reads
++a1b76a8) for the plugin's 128-token KV page: the block size comes from the cache shape (a ``dyn`` round reads
 +``CH / 128 = 8`` consecutive rows of one 128-row block per partition, so ``128 % 8 == 0`` holds); the plugin-side
 +inputs, and the merge of the per-program partials with the sink, are in ``sglang_neuron/ops/mimo_v2/attention.py``,
 +which writes the step's K/V into the cache first, so the kernel's prior keys include the active token.
@@ -3298,7 +3421,7 @@ index 0000000..5ca092f
 +The decode kernel of every layer, configuration, context and batch size (T54 rule LL, user
 +2026-11-13). The T32 block-per-partition kernel (``attention_decode.py``) stays as a test reference.
 +
-+Why (T54 D-303): the T32 kernel walks the requests one after another and, inside a request, the 32
++Why: the T32 kernel walks the requests one after another and, inside a request, the 32
 +slots of a block, so a request costs about 430 dependent instructions per layer and program. A
 +one-core bench and the device trace show the time is the latency of that chain, about 14 us (SWA)
 +/ 22 us (global) per request and layer whatever the context, which at 32 requests is ~24 ms per
@@ -3326,7 +3449,7 @@ index 0000000..5ca092f
 +The instructions of different requests in a round are independent (separate slices of the round
 +tiles), so their latencies overlap; the dependent chain is per round, not per request.
 +
-+Round 3 (T54 D-304): the ``dyn`` slots are compact (one entry per partition run, 1/R of the
++Round 3: the ``dyn`` slots are compact (one entry per partition run, 1/R of the
 +table), and when the K / V tiles of one round are small (``len(rows) * R * (D + Dv) * 2 <=
 +PF_BYTES``, i.e. one request split in at most 4 segments) the rounds run in pairs with two buffer
 +sets, so round ``r + 1``'s index and K / V DMAs are issued before round ``r``'s compute (a
@@ -3360,7 +3483,7 @@ index 0000000..5ca092f
 +M_FLOOR = -1.0e20
 +MASK_PENALTY = -1.0e30
 +SWA_CHUNK = 128
-+DYN_CHUNK = 1024  # R = 8 positions per partition: 3 KB / 2 KB DMA rows (T54 D-303)
++DYN_CHUNK = 1024  # R = 8 positions per partition: 3 KB / 2 KB DMA rows
 +PF_BYTES = 24 * 1024  # per-partition bytes of one round's K + V tiles up to which rounds are pipelined
 +
 +
@@ -3537,7 +3660,7 @@ index 0000000..5ca092f
 +           window, B, BG, BGp, G, NS, CH, D, D1, Dv):
 +    """One round: CH chunk positions of every request in ``mine``, merged into the running state.
 +
-+    The round-2 layout (D-303): each request's K tile is allocated, loaded and transposed in turn
++    The round-2 layout: each request's K tile is allocated, loaded and transposed in turn
 +    (only a few are live at once), V of all requests in one tile."""
 +    v_all = nl.ndarray((P_MAX, B * NS * Dv), dtype=v_rows.dtype, buffer=nl.sbuf)
 +
@@ -3565,7 +3688,7 @@ index 0000000..5ca092f
 +    loaded), ``v_of(b, t)`` its V rows of sub-slot t (``[128, Dv]``)."""
 +    s_ps = nl.ndarray((BG, CH), dtype=nl.float32, buffer=nl.psum)
 +    # accumulate=None (compiler-inferred: the first matmul into s_ps overwrites, the rest
-+    # accumulate), as in attention_decode.py (D-119: explicit flags into slices drop tiles on trn2)
++    # accumulate), as in attention_decode.py (explicit flags into slices drop tiles on trn2)
 +    for b in mine:
 +        k_pm = k_of(b)
 +        kta_ps = nl.ndarray((P_MAX, CH), dtype=kdt, buffer=nl.psum)
@@ -3640,7 +3763,7 @@ index 0000000..5ca092f
 +                              operand1=l_f)
 diff --git a/sglang_neuron/nki/mimo_v2/attention_prefill.py b/sglang_neuron/nki/mimo_v2/attention_prefill.py
 new file mode 100644
-index 0000000..bcd7eb7
+index 0000000..180e554
 --- /dev/null
 +++ b/sglang_neuron/nki/mimo_v2/attention_prefill.py
 @@ -0,0 +1,374 @@
@@ -3648,7 +3771,7 @@ index 0000000..bcd7eb7
 +"""MiMo-V2 prefill / segmented-prefill attention (NKI, design 8.4, T33).
 +
 +Ported from the vLLM-neuron MiMo port (``vllm_neuron/_kernels/mimo_v2/attention_prefill.py`` at a1b76a8) for the
-+plugin's 128-token KV page (P1-T09, D-P1-PL-03, D-P1-PL-25, D-P1-AT-03). The contiguous-key phase, the software
++plugin's 128-token KV page. The contiguous-key phase, the software
 +pipeline and the online softmax are unchanged. The paged-prefix phase is rewritten for the 128-token page: the vLLM
 +port put one 32-token block on each partition (a fold of 128 blocks = 4096 keys, P.V chunks of 128 keys); with
 +128-token pages that layout gives a fold of 128 pages = 16384 keys (two folds cover a 8192 context, so the work would
@@ -3956,7 +4079,7 @@ index 0000000..bcd7eb7
 +    li, ka, kb, w, v_chunks, ck, pen = item
 +    # scores s[q, k] = q . k (raw), Q stationary. accumulate=None (compiler-inferred: first
 +    # write overwrites, second accumulates); explicit flags into PSUM slices dropped a
-+    # d-tile on trn2 in T32's device probe (D-119).
++    # d-tile on trn2 in T32's device probe.
 +    s_ps = nl.ndarray((P_MAX, w), dtype=nl.float32, buffer=nl.psum)
 +    nisa.nc_matmul(dst=s_ps, stationary=qa[:, li, :], moving=ka)
 +    nisa.nc_matmul(dst=s_ps, stationary=qb[:, li, :], moving=kb)
@@ -4018,16 +4141,173 @@ index 0000000..bcd7eb7
 +                              operand0=rec["alpha"], op1=nl.add, operand1=o_ps)
 +    nisa.scalar_tensor_tensor(dst=l_st[:, li:li + 1], data=l_st[:, li:li + 1], op0=nl.multiply,
 +                              operand0=rec["alpha"], op1=nl.add, operand1=rec["lsum"])
+diff --git a/sglang_neuron/nki/mimo_v2/fp8_block_gemm.py b/sglang_neuron/nki/mimo_v2/fp8_block_gemm.py
+new file mode 100644
+index 0000000..e0a42fe
+--- /dev/null
++++ b/sglang_neuron/nki/mimo_v2/fp8_block_gemm.py
+@@ -0,0 +1,85 @@
++# SPDX-License-Identifier: Apache-2.0
++"""MiMo-V2's FP8 block GEMM as one NKI kernel.
++
++The XLA form of ops/mimo_v2/fp8_linear.block_gemm materializes the FP32 partials ``[K / 128, T, N]`` and their scales in
++HBM (about 450 MB of traffic per qkv call at T = 2048), which the 64 ranks of a server share. This
++kernel computes the same values tile by tile in SBUF / PSUM: for each 128-row token tile and each 128-wide K block,
++``part = codes[t, kb] @ w[kb]`` on the TensorEngine (BF16 operands holding the FP8 codes exactly, FP32 accumulation over
++the 128 K rows: the same instruction the XLA bmm issues), ``scale = sa[t, kb] * sw[kb, n]`` (the FP32 product, one
++rounding), ``acc = part * scale`` for the first block and ``acc = acc + part * scale`` after it, the K blocks in order.
++
++Inputs: ``x_t`` [K, T] float8_e4m3fn (the codes, transposed: K on the partitions; each tile is cast to BF16 in SBUF,
++exactly: the cast is the kernel's, so the compiler cannot fold the codes' FP8 rounding into a BF16 one),
++``sa`` [T, KB] FP32, ``w`` [K, N] BF16,
++``sw`` [KB, N] FP32; T a multiple of 128, K = 128 KB. Output [T, N] FP32. LNC: the token tiles are split over the
++programs (interleaved).
++"""
++
++import nki
++import nki.isa as nisa
++import nki.language as nl
++
++P_MAX = 128
++N_BANK = 512  # FP32 elements of one PSUM bank
++
++
++def _fp8_tile_dtype(dtype):
++    """The SBUF dtype of the codes: trn2's E4M3 for a float8_e4m3fn graph input (the FP8 layers compile with the
++    compiler reading float8_e4m3fn as trn2's E4M3, ops/mimo_v2/fp8_linear.compiler_args; nki/mimo_v2/moe_expert_kernels
++    loads its FP8 expert weights the same way), else the input's dtype (nki.simulate)."""
++    return nl.float8_e4m3 if str(dtype) == "float8e4" else dtype
++
++
++def kernel_assert(cond, msg):
++    if not cond:
++        raise AssertionError(msg)
++
++
++@nki.jit
++def fp8_block_gemm(x_t, sa, w, sw):
++    K, T = x_t.shape
++    N = w.shape[1]
++    KB = K // P_MAX
++    kernel_assert(K % P_MAX == 0 and T % P_MAX == 0, f"K {K} and T {T} must be multiples of {P_MAX}")
++    kernel_assert(tuple(sa.shape) == (T, KB) and tuple(w.shape) == (K, N) and tuple(sw.shape) == (KB, N),
++                  f"sa {tuple(sa.shape)} w {tuple(w.shape)} sw {tuple(sw.shape)}")
++    n_prg = nl.num_programs(0) if nl.program_ndim() > 0 else 1
++    prg = nl.program_id(0) if nl.program_ndim() > 0 else 0
++    n_tt = T // P_MAX
++    own = [i for i in range(n_tt) if i % n_prg == prg]
++    n_nc = (N + N_BANK - 1) // N_BANK
++
++    out = nl.ndarray((T, N), dtype=nl.float32, buffer=nl.shared_hbm)
++
++    # the weight [K, N] as [128 (row in block), KB, N], and the weight scales broadcast over the partitions
++    w_sb = nl.ndarray((P_MAX, KB, N), dtype=w.dtype, buffer=nl.sbuf)
++    nisa.dma_copy(dst=w_sb, src=w.ap(pattern=[[N, P_MAX], [P_MAX * N, KB], [1, N]], offset=0))
++    sw_sb = nl.ndarray((P_MAX, KB, N), dtype=nl.float32, buffer=nl.sbuf)
++    nisa.dma_copy(dst=sw_sb, src=sw.ap(pattern=[[0, P_MAX], [N, KB], [1, N]], offset=0))
++
++    for i in own:
++        t0 = i * P_MAX
++        sa_sb = nl.ndarray((P_MAX, KB), dtype=nl.float32, buffer=nl.sbuf)
++        nisa.dma_copy(dst=sa_sb, src=sa.ap(pattern=[[KB, P_MAX], [1, KB]], offset=t0 * KB))
++        x_f8 = nl.ndarray((P_MAX, KB, P_MAX), dtype=_fp8_tile_dtype(x_t.dtype), buffer=nl.sbuf)
++        nisa.dma_copy(dst=x_f8, src=x_t.ap(pattern=[[T, P_MAX], [P_MAX * T, KB], [1, P_MAX]], offset=t0))
++        x_sb = nl.ndarray((P_MAX, KB, P_MAX), dtype=nl.bfloat16, buffer=nl.sbuf)
++        nisa.tensor_copy(dst=x_sb, src=x_f8)
++        acc = nl.ndarray((P_MAX, N), dtype=nl.float32, buffer=nl.sbuf)
++        for c in range(n_nc):
++            n0 = c * N_BANK
++            nc = min(N_BANK, N - n0)
++            for kb in range(KB):
++                part = nl.ndarray((P_MAX, nc), dtype=nl.float32, buffer=nl.psum)
++                nisa.nc_matmul(dst=part, stationary=x_sb[:, kb, :], moving=w_sb[:, kb, n0:n0 + nc], accumulate=False)
++                scale = nl.ndarray((P_MAX, nc), dtype=nl.float32, buffer=nl.sbuf)
++                nisa.tensor_scalar(dst=scale, data=sw_sb[:, kb, n0:n0 + nc], op0=nl.multiply,
++                                   operand0=sa_sb[:, kb:kb + 1])
++                if kb == 0:
++                    nisa.tensor_tensor(dst=acc[:, n0:n0 + nc], data1=part, data2=scale, op=nl.multiply)
++                else:
++                    term = nl.ndarray((P_MAX, nc), dtype=nl.float32, buffer=nl.sbuf)
++                    nisa.tensor_tensor(dst=term, data1=part, data2=scale, op=nl.multiply)
++                    nisa.tensor_tensor(dst=acc[:, n0:n0 + nc], data1=acc[:, n0:n0 + nc], data2=term, op=nl.add)
++        nisa.dma_copy(dst=out.ap(pattern=[[N, P_MAX], [1, N]], offset=t0 * N), src=acc)
++    return out
+diff --git a/sglang_neuron/nki/mimo_v2/kv_page_write.py b/sglang_neuron/nki/mimo_v2/kv_page_write.py
+new file mode 100644
+index 0000000..c4cb79f
+--- /dev/null
++++ b/sglang_neuron/nki/mimo_v2/kv_page_write.py
+@@ -0,0 +1,53 @@
++# SPDX-License-Identifier: Apache-2.0
++"""MiMo-V2 prefill KV write, one page per DMA (NKI).
++
++``ops/mimo_v2/attention.write_kv_pages`` writes a prefill chunk of whole pages: each group of ``page`` rows goes to
++the page of its first row (page 0 for a group of padding rows). Written as ``index_copy_`` over the cache viewed as
++``[pages, page * width]``, the compiler lowers it to one indirect DMA per token row (about 4950 GpSimd DMA_INDIRECT
++instructions per layer for a 2048-row chunk, the F3 profile). This kernel does the same copy as one DMA per page:
++the group's ``page * width`` contiguous elements of ``rows`` go to the cache row at the page index read from
++``index`` (a run-time value, ``scalar_offset`` on dim 0 of the cache viewed as ``[pages, page * width]``). Pure byte
++copies, in group order; the cache is returned as the kernel's output, aliased to its input, so the write is in place.
++
++Contract: ``rows [G, F]`` (G groups of F = page * width elements, the cache's dtype), ``cache`` any shape whose
++leading dim is the page count and whose page holds F elements, ``index [1, G]`` int32 page of each group
++(``0 <= index < pages``, the caller's ``write_kv_pages`` clamps as before).
++"""
++
++import nki
++import nki.isa as nisa
++import nki.language as nl
++
++
++def _page_view(cache, F):
++    return cache.reshape((cache.shape[0], F))
++
++
++@nki.jit
++def kv_page_write(rows, cache, index):
++    """Every group of ``rows`` to its page of ``cache``, one HBM-to-HBM DMA per group, all on program 0 of the logical
++    core (the other program writes nothing)."""
++    G, F = rows.shape
++    pid = nl.program_id(0) if nl.program_ndim() > 0 else 0
++    pages = _page_view(cache, F)
++    idx = nl.ndarray((1, G), dtype=nl.int32, buffer=nl.sbuf)
++    nisa.dma_copy(dst=idx, src=index)
++    for g in (range(G) if pid == 0 else range(0)):
++        nisa.dma_copy(dst=pages.ap(pattern=[[F, 1], [1, F]], offset=0, scalar_offset=idx[0:1, g:g + 1], indirect_dim=0),
++                      src=rows[g:g + 1, 0:F])
++    return cache
++
++
++@nki.jit
++def kv_page_write_split(rows, cache, index):
++    """``kv_page_write`` with the groups dealt to the programs of the logical core (group g on program g % n)."""
++    G, F = rows.shape
++    n = nl.num_programs(0) if nl.program_ndim() > 0 else 1
++    pid = nl.program_id(0) if nl.program_ndim() > 0 else 0
++    pages = _page_view(cache, F)
++    idx = nl.ndarray((1, G), dtype=nl.int32, buffer=nl.sbuf)
++    nisa.dma_copy(dst=idx, src=index)
++    for g in range(pid, G, n):
++        nisa.dma_copy(dst=pages.ap(pattern=[[F, 1], [1, F]], offset=0, scalar_offset=idx[0:1, g:g + 1], indirect_dim=0),
++                      src=rows[g:g + 1, 0:F])
++    return cache
 diff --git a/sglang_neuron/nki/mimo_v2/moe_expert_kernels.py b/sglang_neuron/nki/mimo_v2/moe_expert_kernels.py
 new file mode 100644
-index 0000000..2f86937
+index 0000000..1c2b470
 --- /dev/null
 +++ b/sglang_neuron/nki/mimo_v2/moe_expert_kernels.py
-@@ -0,0 +1,1971 @@
+@@ -0,0 +1,2168 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# Portions copyright Amazon.com, Inc. or its affiliates (nkilib, Apache-2.0): the functions marked "copy of nkilib ..."
 +# are copied from the nkilib installed in the image; every change in them is marked "CHANGED".
-+"""MiMo-V2's routed-expert kernels on GPU SGLang 43881a7's dtype path (P1 p1-full-num round 2, D-P1-FN-08, D-P1-FN-10).
++# moe_tkg_hits_gpu_path and _hit_expert_batch_gpu_path are adapted from moe_tkg_hits_batch.py of vllm-neuron PR #67
++# (https://github.com/vllm-project/vllm-neuron/pull/67, whn09/vllm-neuron a05ad1837fbf,
++# contrib/models/mimo_v2_5/src/kernels/moe_tkg_hits_batch.py; Copyright Amazon.com, Inc. or its affiliates; Apache-2.0;
++# itself derived from nkilib all_expert_impl),
++# as vendored in terrificdm/mimo-v2.6-flash-vllm-neuron-pytorch-native 95d61d8
++# (patches/vllm-neuron/0002-mimo_v2-vendored-copy-of-the-nkilib-moe_tkg-kernels.patch,
++# vllm_neuron/model/mimo_v2/nki_moe_tkg/moe_tkg_hits_batch.py; Apache-2.0); every change is marked "CHANGED".
++"""MiMo-V2's routed-expert kernels on GPU SGLang 43881a7's dtype path.
 +
 +The GPU computes each (token, expert) contribution as the bfloat16 Marlin MoE GEMM outputs: gate and up in bfloat16,
 +``silu_and_mul`` reading them as FP32 and rounding the product once (kernels/jit/csrc/elementwise/activation.cuh:100-117),
@@ -4048,9 +4328,9 @@ index 0000000..2f86937
 +
 +Everything else is nkilib's, called by name (the projections, the weight and token loads, the blockwise mapping
 +semantics, the LNC split of H on decode and of I on prefill). The returned tensors are this rank's bfloat16 partial
-+sums; the sum over the ranks stays the caller's (FP32 all-reduce, D-P1-PL-02(5)).
++sums; the sum over the ranks stays the caller's (FP32 all-reduce).
 +
-+P2 (P2-T11, FP8 experts with one power-of-two scale per output row; the P1 changes above are not touched):
++P2 (FP8 experts with one power-of-two scale per output row; the P1 changes above are not touched):
 +
 +* prefill: the copy also takes nkilib's per-channel weight quantization (``gate_up_proj_scale`` [E, 1, 2 I],
 +  ``down_proj_scale`` [E, 1, H]; every FP8 weight tile copied to bfloat16 in SBUF, the PSUM sum times the FP32 scale;
@@ -4062,6 +4342,13 @@ index 0000000..2f86937
 +* ``weight_dump`` (default None; only the device tests' probe kernels pass one, a production graph never does): the
 +  copies write the weight tile they hold, as it enters the TensorEngine, to that HBM tensor (prefill down: the
 +  bfloat16 copy of the FP8 tile; decode down: the FP8 tile).
++
++P4 (decode of a few rows, ``moe_tkg_hits_gpu_path``): vllm-neuron PR #67's hits-batch loop -- a run-time loop over only
++the local experts some row routed to, packed first in index order by the caller, each expert's weights read once for
++all rows -- on this file's decode path: the gate / up projection and the row-scale down projection are the copies
++above, and the cross-expert sum is FP32 with one rounding, as in ``_all_expert_moe_tkg_static_gpu_path``. The experts
++run in ascending index order and an expert no row chose adds zero in the all-expert sum, so both kernels add the same
++values in the same order.
 +"""
 +
 +from typing import Optional
@@ -4123,7 +4410,9 @@ index 0000000..2f86937
 +    run_gate_up_projection_lhs_rhs_swap,
 +    run_gate_up_projection_non_lhs_rhs_swap,
 +)
-+from nkilib.core.moe.moe_tkg.mlp_parameters import mlpp_has_down_projection_bias  # noqa: F401
++from nkilib.core.moe.moe_tkg.mlp_parameters import MLPBiasParameters, mlpp_has_down_projection_bias  # noqa: F401
++from nkilib.core.moe.moe_tkg.selective_expert_impl import _select_quant_scales
++from nkilib.core.utils.common_types import GateUpDim
 +from nkilib.core.moe.moe_tkg.mlp_tkg_constants import (  # noqa: F401 (names the copied functions use)
 +    MLPTKGConstantsDownTileCounts,
 +)
@@ -4626,6 +4915,187 @@ index 0000000..2f86937
 +            op=nl.add,
 +            dst=output_temp[: dims.H0, : dims.H1_shard, nl.ds(t_free_offset, current_tile_T)],
 +        )
++
++
++# adapted from vllm-neuron PR #67 moe_tkg_hits_batch.py::moe_tkg_hits_batch (file header)
++@nki.jit
++def moe_tkg_hits_gpu_path(
++    hidden_input: nl.NkiTensor,
++    expert_gate_up_weights: nl.NkiTensor,
++    expert_down_weights: nl.NkiTensor,
++    expert_affinities: nl.NkiTensor,
++    expert_index: nl.NkiTensor,
++    num_hits: nl.NkiTensor,
++    expert_gate_up_weights_scale: Optional[nl.NkiTensor] = None,
++    expert_down_weights_scale: Optional[nl.NkiTensor] = None,
++    activation_fn: ActFnType = ActFnType.SiLU,
++):
++    """This rank's experts for T <= 128 rows over the ``num_hits`` local experts they routed to: [T, H].
++
++    hidden_input [T, H]; expert_gate_up_weights [E_L, H, 2, I]; expert_down_weights [E_L, I, H]; expert_affinities
++    [T, E_L] FP32, column j the affinity of every row for the expert ``expert_index[0, j]`` (0 where a row did not
++    choose it); expert_index [1, E_L] int32, the hit experts first in ascending order; num_hits [1, 1] int32;
++    expert_*_scale the FP8 row scales as for ``moe_tkg_gpu_path`` ([E_L, 2, I], [E_L, H])."""
++    quant_type, is_mx = _extract_quantization_type(
++        expert_gate_up_weights=expert_gate_up_weights,
++        expert_gate_up_weights_scale=expert_gate_up_weights_scale,
++        expert_down_weights_scale=expert_down_weights_scale,
++        expert_gate_up_input_scale=None,
++        expert_down_input_scale=None,
++    )
++    kernel_assert(not is_mx, "moe_tkg_hits_gpu_path: MX weights are not supported")
++    # CHANGED: no static (per-expert scalar) scales: the MiMo weights are bfloat16 or FP8 with row scales
++    kernel_assert(quant_type != QuantizationType.STATIC, "moe_tkg_hits_gpu_path: static scales are not supported")
++    kernel_assert(hidden_input.shape[0] <= 128, "moe_tkg_hits_gpu_path: at most 128 rows")
++    kernel_assert(num_hits.dtype == nl.int32, "moe_tkg_hits_gpu_path: num_hits must be int32")
++    kernel_assert(expert_index.dtype == nl.int32, "moe_tkg_hits_gpu_path: expert_index must be int32")
++    kernel_assert(expert_affinities.dtype == nl.float32, "moe_tkg_hits_gpu_path: affinities must be FP32")
++
++    params = MLPParameters(
++        hidden_tensor=hidden_input,
++        gate_proj_weights_tensor=expert_gate_up_weights,
++        up_proj_weights_tensor=expert_gate_up_weights,
++        down_proj_weights_tensor=expert_down_weights,
++        activation_fn=activation_fn,
++        normalization_type=NormType.NO_NORM,
++        gate_w_scale=expert_gate_up_weights_scale,
++        up_w_scale=expert_gate_up_weights_scale,
++        down_w_scale=expert_down_weights_scale,
++        gate_up_in_scale=None,
++        down_in_scale=None,
++        output_dtype=hidden_input.dtype,
++        use_tkg_gate_up_proj_column_tiling=False,
++        use_tkg_down_proj_column_tiling=False,
++        shard_on_h_disabled=False,
++        expert_params=MLPExpertParameters(
++            expert_affinities=expert_affinities,
++            expert_index=expert_index,
++            expert_affinities_eager=None,
++            expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
++        ),
++        quantization_type=quant_type,
++    )
++    output = nl.ndarray(hidden_input.shape, dtype=hidden_input.dtype, buffer=nl.shared_hbm)
++    _hit_expert_batch_gpu_path(params, num_hits, output)
++    return output
++
++
++# adapted from vllm-neuron PR #67 moe_tkg_hits_batch.py::_hit_expert_batch (file header)
++def _hit_expert_batch_gpu_path(params: MLPParameters, num_hits: nl.NkiTensor, output: nl.NkiTensor):
++    T, H = params.hidden_tensor.shape
++    sbm = SbufManager(0, 200 * 1024, get_logger("hit_expert_batch"), use_auto_alloc=H >= 16 * 1024)
++    sbm.open_scope()
++    allocator = sbm.alloc_stack
++
++    io_dtype = params.hidden_tensor.dtype
++    expert_affinities = params.expert_params.expert_affinities
++    dims = MLPTKGConstants.calculate_constants(params)
++    E = dims.E
++    num_I_tiles = div_ceil(dims.I, dims.I0)
++
++    input_sb = allocator([dims.H0, T, dims.H1_shard], dtype=io_dtype, buffer=nl.sbuf, name="input_sb")
++    input_norm_load(params.hidden_tensor, input_sb, params, dims, sbm=sbm)
++
++    # CHANGED: the cross-expert accumulator is FP32 (vLLM / nkilib: io_dtype), zeroed so a batch with no local hit
++    # returns 0
++    output_temp = allocator((dims.H0, dims.H1_shard, T), dtype=nl.float32, buffer=nl.sbuf, name="out_acc")
++    nisa.memset(output_temp, value=0.0)
++    # CHANGED: the gate / up output (SiLU(gate) x up) is FP32 and rounded once to the I/O dtype before the down
++    # projection, as _compute_expert_mlp_tkg_gpu_path (vLLM: written in the I/O dtype by nkilib's projection)
++    gate_up_output = allocator((dims.I0, num_I_tiles, T), dtype=nl.float32, buffer=nl.sbuf, name="gate_up_sb")
++    gate_up_casted = allocator((dims.I0, num_I_tiles, T), dtype=io_dtype, buffer=nl.sbuf, name="gate_up_io")
++    down_sb = allocator((dims.H0, dims.H1_shard, T), dtype=io_dtype, buffer=nl.sbuf, name="down_sb")
++    # Gate/up fp32 accumulators live outside the loop (NCC_IGCA108)
++    gate_up_fp32 = tuple(nl.ndarray((dims.I0, num_I_tiles, T), dtype=nl.float32, buffer=nl.sbuf) for _ in range(2))
++    identity_sb = nl.shared_identity_matrix(T, dtype=io_dtype)
++
++    # Expert list and affinity columns, shifted left by one per iteration.
++    expert_idx = allocator((1, E), dtype=nl.int32, buffer=nl.sbuf, name="hit_idx")
++    nisa.dma_copy(dst=expert_idx, src=params.expert_params.expert_index[0:1, 0:E])
++    idx_shift = allocator((1, E), dtype=nl.int32, buffer=nl.sbuf, name="hit_idx_shift")
++    aff_sb = allocator((T, E), dtype=expert_affinities.dtype, buffer=nl.sbuf, name="aff_sb")
++    nisa.dma_copy(dst=aff_sb[:T, :E], src=expert_affinities[:T, :E])
++    aff_shift = allocator((T, E), dtype=expert_affinities.dtype, buffer=nl.sbuf, name="aff_shift")
++
++    n_sb = allocator((1, 1), dtype=nl.int32, buffer=nl.sbuf, name="num_hits_sb")
++    nisa.dma_copy(dst=n_sb, src=num_hits[0:1, 0:1])
++    n_reg = nisa.register_alloc()
++    nisa.register_load(src=n_sb, dst=n_reg)
++
++    initial_gate = params.gate_proj_weights_tensor
++    initial_up = params.up_proj_weights_tensor
++    initial_down = params.down_proj_weights_tensor
++    initial_quant = params.quant_params
++    params.bias_params = MLPBiasParameters(None, None, None)
++    dims.T = T
++
++    def _body(_):
++        sbm.open_scope()
++        slot0 = expert_idx.ap(pattern=[[E, 1], [1, 1]], offset=0)
++        params.gate_proj_weights_tensor = initial_gate.select(dim=0, index=slot0).select(
++            dim=1, index=GateUpDim.GATE.value
++        )
++        params.up_proj_weights_tensor = initial_up.select(dim=0, index=slot0).select(dim=1, index=GateUpDim.UP.value)
++        params.down_proj_weights_tensor = initial_down.select(dim=0, index=slot0)
++        params.quant_params = _select_quant_scales(initial_quant, slot0)
++        # CHANGED: the static-scale branch is left out (refused above)
++
++        # CHANGED: the copies of this file (vLLM: nkilib's process_gate_up_projection and the vendored down projection)
++        gate_tile_info = _process_gate_up_projection_gpu_path(
++            hidden=input_sb,
++            output=gate_up_output,
++            params=params,
++            dims=dims,
++            sbm=sbm,
++            share_memory_scope=True,
++            use_dge=True,
++            prealloc_gate_up_buffers=gate_up_fp32,
++        )
++        nisa.tensor_copy(dst=gate_up_casted, src=gate_up_output)
++        _process_down_projection_gpu_path(
++            hidden=gate_up_casted,
++            output=down_sb,
++            params=params,
++            dims=dims,
++            gate_tile_info=gate_tile_info,
++            sbm=sbm,
++            use_dge=True,
++        )
++
++        # Column 0 of the affinities, broadcast over partitions: [pmax, T].
++        aff_b = broadcast_all_expert_affinity(
++            aff_sb, 1, 0, 0, T, io_dtype, identity_sb, dims, allocator, sbm.use_auto_alloc
++        )
++        for shard in range(dims.H1_shard):
++            nisa.tensor_tensor(
++                data1=down_sb[: dims.H0, shard, :T],
++                data2=aff_b,
++                op=nl.multiply,
++                dst=down_sb[: dims.H0, shard, :T],
++            )
++        nisa.tensor_tensor(
++            data1=down_sb[: dims.H0, : dims.H1_shard, :T],
++            data2=output_temp[: dims.H0, : dims.H1_shard, :T],
++            op=nl.add,
++            dst=output_temp[: dims.H0, : dims.H1_shard, :T],
++        )
++
++        # Next expert moves to slot 0.
++        nisa.tensor_copy(dst=idx_shift[0:1, 0 : E - 1], src=expert_idx[0:1, 1:E])
++        nisa.tensor_copy(dst=expert_idx[0:1, 0 : E - 1], src=idx_shift[0:1, 0 : E - 1])
++        nisa.tensor_copy(dst=aff_shift[:T, 0 : E - 1], src=aff_sb[:T, 1:E])
++        nisa.tensor_copy(dst=aff_sb[:T, 0 : E - 1], src=aff_shift[:T, 0 : E - 1])
++        sbm.close_scope()
++
++    nl.fori_loop(0, n_reg, _body)
++
++    # CHANGED: one rounding of the FP32 sum to the I/O dtype (vLLM: the io_dtype accumulator is stored)
++    output_sum = allocator((dims.H0, dims.H1_shard, T), dtype=io_dtype, buffer=nl.sbuf, name="out_sum")
++    nisa.tensor_copy(dst=output_sum, src=output_temp)
++    dims.T = T
++    transpose_store(output_sum, output, dims, params.output_dtype, sbm, 0)
++    sbm.close_scope()
++    return output
 +
 +
 +# copy of nkilib nkilib/core/moe/moe_tkg/mlp_tkg_gate_up_projection.py::process_gate_up_projection (line 522)
@@ -6000,17 +6470,17 @@ new file mode 100644
 index 0000000..e69de29
 diff --git a/sglang_neuron/ops/mimo_v2/attention.py b/sglang_neuron/ops/mimo_v2/attention.py
 new file mode 100644
-index 0000000..a98f29a
+index 0000000..de3ce55
 --- /dev/null
 +++ b/sglang_neuron/ops/mimo_v2/attention.py
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,461 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""MiMo-V2 attention over the plugin's paged KV cache: prefill / segmented prefill and decode (P1-T09, P1-T10).
++"""MiMo-V2 attention over the plugin's paged KV cache: prefill / segmented prefill and decode.
 +
 +QK head dim 192 and V head dim 128 are beyond nkilib's attention kernels (d <= 128, one width for Q/K/V), so these
-+ops run the MiMo kernels of ``sglang_neuron/nki/mimo_v2/`` (ported from the vLLM-neuron MiMo port, D-P1-PL-03).
++ops run the MiMo kernels of ``sglang_neuron/nki/mimo_v2/`` (ported from the vLLM-neuron MiMo port).
 +
-+Conventions (D-P1-PL-02):
++Conventions:
 +
 +* KV cache of a layer: K ``[pages, 1, 128, 192]``, V ``[pages, 1, 128, 128]``, BF16, one KV head per rank, page 0
 +  reserved (the runtime's padding rows write there), slot = page x 128 + offset. A GA layer reads the full pool
@@ -6037,18 +6507,28 @@ index 0000000..a98f29a
 +P_MAX = 128
 +M_FLOOR = -1.0e20  # the kernels' running-max floor (attention_prefill / attention_decode_pm)
 +MASK_PENALTY = -1.0e30  # the kernels' additive mask
-+PREFILL_FOLD_BLOCKS = 16  # pages per fold of a GA prefill's cached prefix (D-P1-PL-25)
++PREFILL_FOLD_BLOCKS = 16  # pages per fold of a GA prefill's cached prefix
 +PREFILL_MAX_ROWS = 8192  # Q heads per rank x padded tokens per kernel call (Q tiles + softmax state in SBUF)
 +SWA_CHUNK = 128  # attention_decode_pm.SWA_CHUNK: a SWA decode's one round
 +DYN_CHUNK = 1024  # attention_decode_pm.DYN_CHUNK: positions per program and round of a GA decode
 +# a GA decode of few requests splits each request into KS context segments that run as more kernel rows of the same
-+# rounds (attention_decode_pm docstring; vLLM-neuron attention_nki.pm_split, T54 D-303/D-304)
++# rounds (attention_decode_pm docstring; vLLM-neuron attention_nki.pm_split)
 +PM_SPLIT_ROWS = 32
 +PM_SPLIT_MAX_B1 = 4
 +# the most decode rows one kernel call takes: a call of 128 rows (a DFLASH verify of 16 requests x 8) does not fit the
-+# kernel's SBUF tiles (neuronx-cc NCC_IGCA037, p3-dfl-l6smoke attempt 2); more rows run as calls of this many, each the
++# kernel's SBUF tiles (neuronx-cc NCC_IGCA037); more rows run as calls of this many, each the
 +# shape of a 64-row decode (an EAGLE k = 3 verify of 16 requests), whose rows' results do not depend on the other rows
 +DECODE_KERNEL_MAX_ROWS = 64
++# How write_kv_pages copies a chunk's pages on the device. "index_copy" is the original
++# write (index_copy_ over [pages, page * width], lowered to one indirect DMA per token row); the others write the same
++# bytes in the same group order: "loop" one index_copy_ of one page per group, "index_put" index_put_ of all groups,
++# "nki" one HBM-to-HBM DMA per page (nki/mimo_v2/kv_page_write.kv_page_write, on program 0), "nki_split" the same with
++# the groups dealt to the programs of the logical core. A CPU process always takes the torch write.
++# "index_put_sp": index_put for chunks of at least KV_PAGE_WRITE_SP_MIN_ROWS rows (the
++# sequence-parallel 4096 / 8192 buckets), index_copy for the shorter ones, whose programs then stay those of "index_copy"
++KV_PAGE_WRITE_SP_MIN_ROWS = 4096
++KV_PAGE_WRITE = "index_put_sp"
++KV_PAGE_WRITE_IMPLS = ("index_copy", "loop", "index_put", "nki", "nki_split", "index_put_sp")
 +
 +
 +def _lnc() -> int:
@@ -6069,16 +6549,60 @@ index 0000000..a98f29a
 +    v_cache.view(-1, dv).index_copy_(0, slots, v.reshape(-1, dv).to(v_cache.dtype))
 +
 +
++def write_kv_pages(k_cache: torch.Tensor, v_cache: torch.Tensor, slot_mapping: torch.Tensor, k: torch.Tensor,
++                   v: torch.Tensor, impl: Optional[str] = None) -> None:
++    """``write_kv`` for a prefill chunk of whole pages, one copy per page instead of one per token.
++
++    The chunk ``[T]`` (T a multiple of the page) starts on a page boundary (graph_runner checks the slots,
++    ``check_page_slots``), so chunk row ``r`` is slot ``page(r // P) * P + r % P``. Each group of ``P`` rows is written
++    whole into the page of its first row (the reserved page 0 for a group of padding rows): the slots of the request's
++    real tokens get the bytes ``write_kv`` writes, and the slots after its last real token, in its last page, get the
++    padding rows' K/V. Those slots lie past the sequence's end, which no attention reads (every query sees positions up
++    to its own) and the next decode step overwrites before its position is read; the pool never zeroes its pages
++    (memory_pool.NeuronMHATokenToKVPool), so such slots held stale KV before this write as well.
++    """
++    pages, _, page, d = k_cache.shape
++    dv = v_cache.shape[-1]
++    slots = slot_mapping.reshape(-1).to(torch.long)
++    groups = slots.shape[0] // page
++    first = slots.reshape(groups, page)[:, 0]
++    index = torch.where((first >= page) & (first < pages * page), first // page, torch.zeros_like(first))
++    impl = impl or KV_PAGE_WRITE
++    if impl not in KV_PAGE_WRITE_IMPLS:
++        raise ValueError(f"KV page write {impl!r} is not one of {KV_PAGE_WRITE_IMPLS}")
++    if impl == "index_put_sp":
++        impl = "index_put" if slots.shape[0] >= KV_PAGE_WRITE_SP_MIN_ROWS else "index_copy"
++    if impl.startswith("nki") and can_run_kernel(k):
++        from sglang_neuron.backend.stack import wrap_nki
++        from sglang_neuron.nki.mimo_v2.kv_page_write import kv_page_write, kv_page_write_split
++
++        kernel = wrap_nki(kv_page_write if impl == "nki" else kv_page_write_split,
++                          alias_outputs_in_place=True)[_lnc()]
++        index32 = index.to(torch.int32).reshape(1, groups)
++        for cache, rows, width in ((k_cache, k, d), (v_cache, v, dv)):
++            kernel(rows.reshape(groups, page * width).to(cache.dtype), cache, index32)
++        return
++    for cache, rows, width in ((k_cache, k, d), (v_cache, v, dv)):
++        flat, src = cache.view(pages, page * width), rows.reshape(groups, page * width).to(cache.dtype)
++        if impl == "loop":
++            for g in range(groups):
++                flat.index_copy_(0, index[g:g + 1], src[g:g + 1])
++        elif impl == "index_put":
++            flat.index_put_((index,), src)
++        else:
++            flat.index_copy_(0, index, src)
++
++
 +def round_to_bf16(x: torch.Tensor) -> torch.Tensor:
 +    """FP32 ``x`` rounded to the nearest BF16 value, kept in FP32, written as three FP32 ops (a Veltkamp split with
-+    2^16 + 1) so the compiler keeps the rounding (vLLM-neuron moe.round_to_bf16, T49 D-219). Finite |x| < 2^111."""
++    2^16 + 1) so the compiler keeps the rounding (vLLM-neuron moe.round_to_bf16). Finite |x| < 2^111."""
 +    c = x * 65537.0
 +    return c - (c - x)
 +
 +
 +def kernel_operand(x: torch.Tensor) -> torch.Tensor:
 +    """A bit-identical new tensor for a BF16 kernel operand computed in the graph (vLLM-neuron
-+    attention_nki.kernel_operand, T54 D-304: a decode kernel reading an elementwise result that also feeds another
++    attention_nki.kernel_operand: a decode kernel reading an elementwise result that also feeds another
 +    op could read wrong data)."""
 +    return round_to_bf16(x.to(torch.float32)).to(x.dtype)
 +
@@ -6096,7 +6620,8 @@ index 0000000..a98f29a
 +        q: ``[B, T, nq, 192]`` post-RoPE queries of each request's chunk (positions ``cached .. cached + T - 1``;
 +            rows past the request's real tokens are padding, whose keys are causally invisible to the real rows).
 +        k, v: ``[B, T, 1, 192]`` / ``[B, T, 1, 128]`` the chunk's keys / values.
-+        slot_mapping: ``[B, T]`` (or ``[T]`` for one request) the chunk's cache slots.
++        slot_mapping: ``[B, T]`` (or ``[T]`` for one request) the chunk's cache slots; a chunk of whole pages (T a
++            multiple of the page, every prefill bucket) is written page by page (``write_kv_pages``).
 +        block_table: ``[B, NB]`` int32 pages of each request (-1 past its end).
 +        cached_seq_len: ``[B, 1]`` int32 tokens already in the cache, a whole number of pages.
 +        window: SWA window (keys per query, its own included), or None for a GA layer.
@@ -6107,9 +6632,10 @@ index 0000000..a98f29a
 +    """
 +    B, T = q.shape[:2]
 +    slots = slot_mapping.reshape(B, T)
++    whole_pages = T % k_cache.shape[2] == 0
 +    outs = []
 +    for b in range(B):
-+        write_kv(k_cache, v_cache, slots[b], k[b], v[b])
++        (write_kv_pages if whole_pages else write_kv)(k_cache, v_cache, slots[b], k[b], v[b])
 +        args = (q[b], k[b], v[b], k_cache, v_cache, block_table[b:b + 1], cached_seq_len[b:b + 1])
 +        if can_run_kernel(q):
 +            outs.append(_prefill_kernel(*args, window=window, sink=sink, scale=scale))
@@ -6411,22 +6937,22 @@ index 0000000..a98f29a
 +    return torch.stack(outs)
 diff --git a/sglang_neuron/ops/mimo_v2/dense_mlp.py b/sglang_neuron/ops/mimo_v2/dense_mlp.py
 new file mode 100644
-index 0000000..6cf05a3
+index 0000000..4087e97
 --- /dev/null
 +++ b/sglang_neuron/ops/mimo_v2/dense_mlp.py
 @@ -0,0 +1,29 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""MiMo-V2's layer-0 dense SwiGLU MLP on one TP rank, BF16 weights (P1-T12, contract G1-moe#2).
++"""MiMo-V2's layer-0 dense SwiGLU MLP on one TP rank, BF16 weights.
 +
 +TP64: rank r holds the intermediate slice [256r, 256r + 256) of the 16384 (gate/up columns, down rows) and returns its
-+partial sum [T, H] BF16; the sum over the ranks (BF16 partials, FP32 all-reduce, D-P1-PL-02(5)) is the caller's.
++partial sum [T, H] BF16; the sum over the ranks (BF16 partials, FP32 all-reduce) is the caller's.
 +
 +GPU SGLang 43881a7 path: gate_up and down are BF16 GEMMs with FP32 accumulation and BF16 outputs; silu_and_mul takes
 +the BF16 gate and up to FP32, computes ``gate / (1 + exp(-gate)) * up`` and rounds once to BF16
 +(kernels/jit/csrc/elementwise/activation.cuh:100-117). The same torch ops run on a NeuronCore and on a CPU. The gate and
 +up are read as FP32 through ``round_to_bf16``: in the full model graph the device compiler folds the BF16 rounding of
-+the GEMM output away when it is read as FP32 (D-P1-L6-09; p1-full-num round 1, layer 0 mlp.partial prefill R_iso
-+0.70, D-P1-FN-08), the Veltkamp form keeps it (exact on a BF16 value, so a CPU computes the same).
++the GEMM output away when it is read as FP32 (measured on layer 0 mlp.partial prefill: R_iso
++0.70), the Veltkamp form keeps it (exact on a BF16 value, so a CPU computes the same).
 +"""
 +
 +import torch
@@ -6446,14 +6972,14 @@ index 0000000..6cf05a3
 +    return act @ down
 diff --git a/sglang_neuron/ops/mimo_v2/fp8_linear.py b/sglang_neuron/ops/mimo_v2/fp8_linear.py
 new file mode 100644
-index 0000000..f51e119
+index 0000000..ec16937
 --- /dev/null
 +++ b/sglang_neuron/ops/mimo_v2/fp8_linear.py
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,199 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""MiMo-V2's FP8 block linear layers on one TP rank (P2-T08; contract G2-linear#1): the fused qkv_proj and layer 0's
++"""MiMo-V2's FP8 block linear layers on one TP rank: the fused qkv_proj and layer 0's
 +dense MLP, FP8 block 128 x 128 weights times dynamically quantized FP8 activations, as GPU SGLang 43881a7 on H200
-+(D-P2-PL-05, D-P2-PL-21).
++.
 +
 +Activation (``quant_act``), GPU SGLang's per-token-group quantization (kernels/jit/csrc/gemm/per_token_group_quant.cuh
 +:319-365; refgen ``Emu.fp8_quant_act``) per token and 128 columns: ``amax = max(max |x|, 1e-10)`` (abs before max),
@@ -6461,7 +6987,7 @@ index 0000000..f51e119
 +trn2's E4M3 ends at 240, so the code stored is ``e4m3(clamp(fp32(x) * fp32(448 / amax) * 0.5, +-224))`` (one rounding;
 +``q / 2`` whenever |q| >= 2^-5) and the scale ``2 * sa``: the same grid, the dequantized value the GPU's. The device
 +compiler turns ``448 / amax`` into ``448 * (1 / amax)``, one FP32 ulp off for some amax, which moves codes that sit on
-+an E4M3 rounding midpoint (p2-linear-ops run 2, D-P2-LN-04); ``quant_multiplier`` computes the correctly rounded
++an E4M3 rounding midpoint; ``quant_multiplier`` computes the correctly rounded
 +quotient with FP32 ops the compiler keeps.
 +
 +GEMM (``block_gemm``), DeepGEMM's FP8 block GEMM: per 128-wide K block the code products summed in FP32 (codes are
@@ -6471,17 +6997,22 @@ index 0000000..f51e119
 +the FP8 x FP8 products run at the BF16 rate; on a CPU the same algorithm runs as an FP32 bmm (``bmm`` with
 +``out_dtype`` has no CPU kernel), with the same values. All the tokens go through one batched product (FP32 partials
 +``[K / 128, T, N]``): splitting them into chunks joined by a concatenation made neuronx-cc unroll the consumers of the
-+joined result into a 30-fold larger prefill-2048 NEFF and a 5.7-fold slower prefill (D-P3-PRE-03); each output
++joined result into a 30-fold larger prefill-2048 NEFF and a 5.7-fold slower prefill; each output
 +element's arithmetic does not depend on the rows beside it, so the values are the same.
++On the device, a caller that asks for it (``nki=True``: the fused qkv_proj) and a row count that is a multiple of 128
++(every prefill chunk) runs the same arithmetic as one NKI kernel (nki/mimo_v2/fp8_block_gemm.py) that keeps the
++partials in PSUM / SBUF instead of HBM; its output equals the
++batched XLA form bit for bit at every TP64 rank shape (tests/mimo_v2/device/test_fp8_block_gemm_kernel.py,
++the development notes). Decode batches (fewer than 128 rows) and the CPU take the XLA / torch form.
 +
 +Compiling: neuronx-cc refuses float8_e4m3fn tensors on trn2 (NCC_EVRF051) unless told to read them as trn2's E4M3
 +(``FP8_HLO_OPTION``, added to a graph family's arguments by ``compiler_args``; the vLLM-neuron port compiles its FP8
 +graphs the same way, neuron_model_runner.py). Every code here is within +-224, where the two formats hold the same
 +values with the same bits.
 +
-+Rounding the device compiler keeps (P1 T1, D-P1-L6-09): an op's BF16 input is read as FP32 through ``round_to_bf16``
++Rounding the device compiler keeps (P1 T1): an op's BF16 input is read as FP32 through ``round_to_bf16``
 +(the compiler folds ``y.to(bf16).float()`` of an FP32 ``y`` back into ``y``; the Veltkamp form is exact on a BF16
-+value), and the FP32 accumulation is rounded to BF16 by ``round_to_bf16`` before the cast (D-P2-PL-21 (8)).
++value), and the FP32 accumulation is rounded to BF16 by ``round_to_bf16`` before the cast.
 +"""
 +
 +from __future__ import annotations
@@ -6490,9 +7021,11 @@ index 0000000..f51e119
 +from torch import Tensor
 +
 +from sglang_neuron.ops.mimo_v2.attention import round_to_bf16
++from sglang_neuron.utils.neuron_utils import can_run_kernel
 +
 +FP8 = torch.float8_e4m3fn
 +BLOCK = 128
++KERNEL_SBUF_BYTES = 160 * 1024  # of a 192 KiB trn2 SBUF partition; the rest for the kernel's per-tile buffers
 +GPU_FP8_MAX = 448.0
 +AMAX_FLOOR = 1e-10
 +CODE_MAX = GPU_FP8_MAX / 2  # 224 <= 240, trn2 E4M3
@@ -6528,7 +7061,7 @@ index 0000000..f51e119
 +    """``fp32(448 / amax)`` correctly rounded, for FP32 ``amax`` > 0 (a BF16 value, or the 1e-10 floor): the reciprocal's
 +    quotient ``q = 448 * (1 / amax)`` corrected once by the exact residual ``448 - q * amax`` (Dekker's product: p + err
 +    == q * amax exactly; 448 - p is exact as p is within a few ulps of 448). 448 / amax is never an FP32 midpoint for
-+    such amax and lies at least about ulp / 512 from one, beyond the correction's error (D-P2-LN-04). Above 2^100 the
++    such amax and lies at least about ulp / 512 from one, beyond the correction's error. Above 2^100 the
 +    split could overflow and ``q`` is returned."""
 +    r = 1.0 / amax
 +    q = r * GPU_FP8_MAX
@@ -6562,7 +7095,7 @@ index 0000000..f51e119
 +    return torch.bmm(a.to(torch.bfloat16), b.to(torch.bfloat16), out_dtype=torch.float32)
 +
 +
-+def block_gemm(codes: Tensor, scales: Tensor, w: Tensor, w_scale: Tensor) -> Tensor:
++def block_gemm(codes: Tensor, scales: Tensor, w: Tensor, w_scale: Tensor, *, nki: bool = False) -> Tensor:
 +    """FP32 [T, N]: ``sum_kb (codes[:, kb] @ w[kb]) * (scales[:, kb] * w_scale[kb])``, the K blocks added in order.
 +
 +    codes [T, K] float8_e4m3fn, scales [T, K / 128] FP32, w [K, N] float8_e4m3fn, w_scale [K / 128, N] FP32."""
@@ -6572,6 +7105,15 @@ index 0000000..f51e119
 +    if w.shape[0] != k or tuple(w_scale.shape) != (kb, n) or tuple(scales.shape) != (tokens, kb):
 +        raise ValueError(f"FP8 block GEMM of codes {tuple(codes.shape)}, scales {tuple(scales.shape)}, weight "
 +                         f"{tuple(w.shape)}, weight scale {tuple(w_scale.shape)}")
++    if nki and can_run_kernel(codes) and tokens % BLOCK == 0 and _kernel_sbuf_bytes(kb, n) <= KERNEL_SBUF_BYTES:
++        return _block_gemm_kernel(codes, scales, w, w_scale)
++    return _block_gemm_xla(codes, scales, w, w_scale)
++
++
++def _block_gemm_xla(codes: Tensor, scales: Tensor, w: Tensor, w_scale: Tensor) -> Tensor:
++    tokens, k = codes.shape
++    n = w.shape[1]
++    kb = k // BLOCK
 +    wb = w.reshape(kb, BLOCK, n)
 +    part = _partials(codes.reshape(tokens, kb, BLOCK).transpose(0, 1), wb)                 # [KB, T, N]
 +    scale = scales.t().unsqueeze(-1) * w_scale.unsqueeze(1)                                # [KB, T, N]
@@ -6581,9 +7123,28 @@ index 0000000..f51e119
 +    return acc
 +
 +
-+def linear_quantized(codes: Tensor, scales: Tensor, w: Tensor, w_scale: Tensor) -> Tensor:
++def _kernel_sbuf_bytes(kb: int, n: int) -> int:
++    """Bytes per SBUF partition the kernel keeps: the BF16 weight and FP32 weight scales of all K blocks, one token
++    tile's codes, the FP32 accumulator."""
++    return kb * n * (2 + 4) + kb * BLOCK * 2 + n * 4
++
++
++def _block_gemm_kernel(codes: Tensor, scales: Tensor, w: Tensor, w_scale: Tensor) -> Tensor:
++    """block_gemm as one NKI kernel (nki/mimo_v2/fp8_block_gemm.py)."""
++    from sglang_neuron.backend.stack import wrap_nki
++    from sglang_neuron.nki.mimo_v2.fp8_block_gemm import fp8_block_gemm
++    from sglang_neuron.utils.hardware_config import get_logical_nc_config
++
++    # the FP8 codes go in as they are (cast in the kernel): a BF16 copy here let neuronx-cc compute the codes as
++    # FP8(BF16(z)), a double rounding
++    x_t = codes.t().contiguous()
++    return wrap_nki(fp8_block_gemm)[get_logical_nc_config()](x_t, scales.contiguous(), w.to(torch.bfloat16),
++                                                              w_scale.contiguous())
++
++
++def linear_quantized(codes: Tensor, scales: Tensor, w: Tensor, w_scale: Tensor, *, nki: bool = False) -> Tensor:
 +    """The BF16 output [T, N] of the FP8 GEMM of already quantized activations: one rounding of the FP32 result."""
-+    return round_to_bf16(block_gemm(codes, scales, w, w_scale)).to(torch.bfloat16)
++    return round_to_bf16(block_gemm(codes, scales, w, w_scale, nki=nki)).to(torch.bfloat16)
 +
 +
 +def fp8_linear(x: Tensor, w: Tensor, w_scale: Tensor) -> Tensor:
@@ -6616,35 +7177,37 @@ index 0000000..f51e119
 +    return partial
 diff --git a/sglang_neuron/ops/mimo_v2/moe_experts.py b/sglang_neuron/ops/mimo_v2/moe_experts.py
 new file mode 100644
-index 0000000..ccc2780
+index 0000000..d444182
 --- /dev/null
 +++ b/sglang_neuron/ops/mimo_v2/moe_experts.py
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,332 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""MiMo-V2's routed experts on one EP rank, BF16 weights (P1-T12, contract G1-moe#2).
++"""MiMo-V2's routed experts on one EP rank, BF16 weights.
 +
 +EP64: rank r holds the 4 experts [4r, 4r + 4) whole (intermediate 2048, no TP inside an expert). The ops take the
-+routing as the router computed it (D-P1-PL-02(4)): ``affinities`` [T, 256] FP32, each token's normalised weight for
++routing as the router computed it: ``affinities`` [T, 256] FP32, each token's normalised weight for
 +its 8 chosen experts and zero elsewhere, and ``index`` [T, 8] int32, the chosen experts in slot order. They return this
 +rank's partial sum [T, H] BF16 of weight x SiLU-gated expert MLP over its own experts; the sum over the ranks (BF16
-+partials, FP32 all-reduce, D-P1-PL-02(5)) is the caller's.
++partials, FP32 all-reduce) is the caller's.
 +
 +* Prefill: nkilib moe_cte's shard_on_i_hybrid kernel (never shard_on_block, whose FP8 scales are placeholders,
-+  contract G1-moe#2), in the copy nki/mimo_v2/moe_expert_kernels.shard_on_i_hybrid_gpu_path. build_blockwise_mapping
++  the development notes), in the copy nki/mimo_v2/moe_expert_kernels.shard_on_i_hybrid_gpu_path. build_blockwise_mapping
 +  puts each local expert's tokens in blocks of BLOCK_SIZE slots, the blocks that hold tokens first; with no static
 +  blocks the kernel's run-time loop runs exactly those (conditions), zero when no token chose this rank. An expert's
 +  intermediate splits over the two programs of the logical core; the kernel accumulates in ACCUMULATION_DTYPE (FP32:
 +  the two programs' down-projection halves are summed in FP32, as one FP32 GEMM over the whole intermediate on the
-+  GPU, D-P1-MO-01).
++  GPU).
 +* Decode: nkilib moe_tkg (every local expert over at most 128 tokens per call, the unchosen experts masked,
-+  POST_SCALE) in the copy nki/mimo_v2/moe_expert_kernels.moe_tkg_gpu_path.
++  POST_SCALE) in the copy nki/mimo_v2/moe_expert_kernels.moe_tkg_gpu_path; a graph of at most HITS_MAX_ROWS rows
++  runs moe_expert_kernels.moe_tkg_hits_gpu_path instead (vllm-neuron PR #67's hits batch on the same copies): only the
++  local experts some row chose, packed first in index order by pack_hit_experts, each expert's weights read once.
 +
 +Both copies compute each (token, expert) contribution on GPU SGLang 43881a7's dtype path -- the gate and up GEMM sums
 +rounded to BF16, SiLU(gate) x up in FP32 rounded to BF16, the down projection rounded to BF16 times the BF16 affinity
 +(a BF16 product) -- and sum a token's experts on this rank in FP32 with one rounding to BF16 (the GPU's FP32 top-k sum);
-+nkilib's kernels keep the gate / up sums FP32 and the cross-expert sum BF16 (D-P1-FN-08, D-P1-FN-10).
++nkilib's kernels keep the gate / up sums FP32 and the cross-expert sum BF16.
 +
-+FP8 experts (P2-T11, ``prefill_experts_fp8`` / ``decode_experts_fp8``; the P1 bfloat16 entries above stay for a layer
++FP8 experts (``prefill_experts_fp8`` / ``decode_experts_fp8``; the P1 bfloat16 entries above stay for a layer
 +of the expert fallback list): the codes (float8_e4m3fn, at most 192) of each expert with one power-of-two FP32 scale per
 +output row (models/mimo_v2/fp8_codec.encode_expert_rows), the activations bfloat16. On the device the same two kernel
 +copies take the scales: prefill nkilib shard_on_i_hybrid's per-channel weight quantization (each FP8 weight tile
@@ -6673,7 +7236,11 @@ index 0000000..ccc2780
 +from torch import Tensor
 +
 +from sglang_neuron.backend.stack import wrap_nki
-+from sglang_neuron.nki.mimo_v2.moe_expert_kernels import moe_tkg_gpu_path, shard_on_i_hybrid_gpu_path
++from sglang_neuron.nki.mimo_v2.moe_expert_kernels import (
++    moe_tkg_gpu_path,
++    moe_tkg_hits_gpu_path,
++    shard_on_i_hybrid_gpu_path,
++)
 +from sglang_neuron.ops.moe.moe_blockwise import build_blockwise_mapping
 +from sglang_neuron.utils.hardware_config import get_logical_nc_config
 +from sglang_neuron.utils.neuron_utils import can_run_kernel
@@ -6685,6 +7252,9 @@ index 0000000..ccc2780
 +ACCUMULATION_DTYPE = nl.float32
 +# the decode kernel's token limit per call
 +DECODE_MAX_TOKENS = 128
++# decode graphs of at most this many rows run the hits kernel (vLLM port MOE_TKG_HITS_MAX_ROWS_DEFAULT: one decode
++# request with MTP k = 3 is 4 rows; at 8 rows and more all-expert is as fast or faster there)
++HITS_MAX_ROWS = 4
 +FP8 = torch.float8_e4m3fn
 +
 +
@@ -6767,6 +7337,46 @@ index 0000000..ccc2780
 +    )
 +
 +
++@nki.jit
++def _moe_tkg_hits(hidden, gate_up, down, affinities, order, num_hits):
++    return moe_tkg_hits_gpu_path(hidden, gate_up, down, affinities, order, num_hits, activation_fn=ActFnType.SiLU)
++
++
++@nki.jit
++def _moe_tkg_hits_fp8(hidden, gate_up, down, gate_up_scale, down_scale, affinities, order, num_hits):
++    # _moe_tkg_hits with the FP8 weights' row scales ([E, 2, I], [E, H])
++    return moe_tkg_hits_gpu_path(hidden, gate_up, down, affinities, order, num_hits,
++                                 expert_gate_up_weights_scale=gate_up_scale, expert_down_weights_scale=down_scale,
++                                 activation_fn=ActFnType.SiLU)
++
++
++# Adapted from pack_hit_experts in vllm_neuron/model/mimo_v2/moe.py of
++# terrificdm/mimo-v2.6-flash-vllm-neuron-pytorch-native 95d61d8
++# (patches/vllm-neuron/0003-mimo_v2-MiMo-V2.6-Flash-model-for-the-native-backend.patch; Apache-2.0). CHANGED: E_L renamed
++# num_local, the docstring and comments rewritten; the computation is the same.
++def pack_hit_experts(affinities: Tensor):
++    """The local experts that any row chose, first, for ``moe_tkg_hits_gpu_path``.
++
++    ``affinities`` [T, E_L] (zero where a row did not choose the expert). Returns the affinities with their columns
++    reordered [T, E_L] FP32, the local expert ids in that order [1, E_L] int32 (the hit experts first, in index order,
++    then the others in index order) and the hit count [1, 1] int32. Built from element-wise products and sums of 0 / 1
++    values and a column gather (no sort, no FP32 matmul), so the reordered affinities are the input columns bit for
++    bit."""
++    num_local = affinities.shape[1]
++    dev = affinities.device
++    hit = (affinities != 0).any(dim=0)
++    k = hit.to(torch.float32)
++    lower = torch.tril(torch.ones(num_local, num_local, dtype=torch.float32, device=dev), diagonal=-1)
++    kept_before = (lower * k.view(1, num_local)).sum(dim=1)
++    dropped_before = (lower * (1 - k).view(1, num_local)).sum(dim=1)
++    pos = torch.where(hit, kept_before, k.sum() + dropped_before)
++    slots = torch.arange(num_local, dtype=torch.float32, device=dev)
++    perm = (pos.view(num_local, 1) == slots.view(1, num_local)).to(torch.float32)
++    order = (slots.view(num_local, 1) * perm).sum(dim=0).to(torch.int64)
++    packed = affinities.to(torch.float32).index_select(1, order)
++    return packed, order.to(torch.int32).view(1, num_local), hit.sum(dtype=torch.int32).view(1, 1)
++
++
 +def local_affinities(affinities: Tensor, rank_id: Tensor, num_local: int) -> Tensor:
 +    """[T, num_local] the columns of this rank's experts, located by the rank tensor so every rank traces one
 +    graph."""
@@ -6801,11 +7411,15 @@ index 0000000..ccc2780
 +
 +
 +def decode_experts(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affinities: Tensor, index: Tensor,
-+                   rank_id: Tensor) -> Tensor:
-+    """This rank's experts on a decode batch ``hidden`` [T, H] BF16: [T, H] BF16, by moe_tkg_gpu_path on tiles of at
-+    most DECODE_MAX_TOKENS rows. Arguments as prefill_experts; index [T, 8] int32 the chosen global experts."""
++                   rank_id: Tensor, hits_max_rows: int = HITS_MAX_ROWS) -> Tensor:
++    """This rank's experts on a decode batch ``hidden`` [T, H] BF16: [T, H] BF16, by moe_tkg_hits_gpu_path when
++    T <= hits_max_rows, else by moe_tkg_gpu_path on tiles of at most DECODE_MAX_TOKENS rows. Arguments as
++    prefill_experts; index [T, 8] int32 the chosen global experts."""
 +    if not can_run_kernel(hidden):
 +        return _torch_experts(hidden, gate_up, down, local_affinities(affinities, rank_id, gate_up.shape[0]))
++    if hidden.shape[0] <= hits_max_rows:
++        packed, order, num_hits = pack_hit_experts(local_affinities(affinities, rank_id, gate_up.shape[0]))
++        return wrap_nki(_moe_tkg_hits)[get_logical_nc_config()](hidden, gate_up, down, packed, order, num_hits)
 +    kernel = wrap_nki(_moe_tkg_all_experts)[get_logical_nc_config()]
 +    tiles = [kernel(hidden[s:s + DECODE_MAX_TOKENS], gate_up, down, affinities[s:s + DECODE_MAX_TOKENS],
 +                    index[s:s + DECODE_MAX_TOKENS], rank_id)
@@ -6879,7 +7493,8 @@ index 0000000..ccc2780
 +
 +
 +def decode_experts_fp8(hidden: Tensor, *, gate_up: Tensor, gate_up_scale: Tensor, down: Tensor, down_scale: Tensor,
-+                       affinities: Tensor, index: Tensor, rank_id: Tensor) -> Tensor:
++                       affinities: Tensor, index: Tensor, rank_id: Tensor,
++                       hits_max_rows: int = HITS_MAX_ROWS) -> Tensor:
 +    """``decode_experts`` on FP8 experts (arguments as ``prefill_experts_fp8``); the kernel reads the row scales as
 +    [E_local, 2, I] and [E_local, H] (the same memory)."""
 +    check_fp8_experts(hidden, gate_up, gate_up_scale, down, down_scale)
@@ -6887,22 +7502,26 @@ index 0000000..ccc2780
 +    if not can_run_kernel(hidden):
 +        gate_up_bf16, down_bf16 = dequantize_experts(gate_up, gate_up_scale, down, down_scale)
 +        return _torch_experts(hidden, gate_up_bf16, down_bf16, local_affinities(affinities, rank_id, num_local))
-+    kernel = wrap_nki(_moe_tkg_all_experts_fp8)[get_logical_nc_config()]
 +    gu_scale = gate_up_scale.reshape(num_local, 2, inter)
 +    dn_scale = down_scale.reshape(num_local, hidden_size)
++    if hidden.shape[0] <= hits_max_rows:
++        packed, order, num_hits = pack_hit_experts(local_affinities(affinities, rank_id, num_local))
++        return wrap_nki(_moe_tkg_hits_fp8)[get_logical_nc_config()](hidden, gate_up, down, gu_scale, dn_scale, packed,
++                                                                    order, num_hits)
++    kernel = wrap_nki(_moe_tkg_all_experts_fp8)[get_logical_nc_config()]
 +    tiles = [kernel(hidden[s:s + DECODE_MAX_TOKENS], gate_up, down, gu_scale, dn_scale,
 +                    affinities[s:s + DECODE_MAX_TOKENS], index[s:s + DECODE_MAX_TOKENS], rank_id)
 +             for s in range(0, hidden.shape[0], DECODE_MAX_TOKENS)]
 +    return tiles[0] if len(tiles) == 1 else torch.cat(tiles, dim=0)
 diff --git a/sglang_neuron/ops/mimo_v2/prompt_logprobs.py b/sglang_neuron/ops/mimo_v2/prompt_logprobs.py
 new file mode 100644
-index 0000000..476e850
+index 0000000..ba63dee
 --- /dev/null
 +++ b/sglang_neuron/ops/mimo_v2/prompt_logprobs.py
 @@ -0,0 +1,75 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""MiMo-V2's prompt logprobs on the device (P3-T04; tasks.json conventions.graph_interface.outputs.prompt_logprobs,
-+D-P3-PRE-06): the prefill graph's ``prompt_lp`` switch scores every row of the chunk against the next prompt token and
++"""MiMo-V2's prompt logprobs on the device (tasks.json conventions.graph_interface.outputs.prompt_logprobs,
++the development notes): the prefill graph's ``prompt_lp`` switch scores every row of the chunk against the next prompt token and
 +returns ``[T, 2k + 2]`` FP32 instead of the ``[T, vocab]`` logits.
 +
 +GPU SGLang computes a prompt's logprobs on the host side of the model from the full logits (log_softmax in FP32 over
@@ -6948,7 +7567,7 @@ index 0000000..476e850
 +    base = rank.reshape(-1)[0].to(torch.int64) * width
 +    ids = torch.arange(width, dtype=torch.int64, device=logits.device) + base
 +    # the BF16 values as FP32 with their rounding kept: a plain .float() of the LM head's output is folded back into
-+    # the matmul's unrounded FP32 result on the device (D-P1-L6-09, D-P3-PRE-10)
++    # the matmul's unrounded FP32 result on the device
 +    x = round_to_bf16(logits.float()).masked_fill(ids.unsqueeze(0) >= vocabulary_size, float("-inf"))
 +    target = next_ids.reshape(-1).to(torch.int64)
 +    local = target - base

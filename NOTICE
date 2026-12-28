@@ -12,6 +12,10 @@ It contains code adapted from, or written with reference to, the third-party pro
   sglang-neuron itself is not redistributed here: scripts/setup_source.sh clones it from GitHub at the pinned
   commit and applies the patches. The MiMo-V2 model package, its NKI kernels and operators follow the structure of
   the existing sglang-neuron model packages.
+  The warm-up compile queue behind SGLANG_NEURON_PRECOMPILE (sglang_neuron/model_executor/graph_runner.py,
+  sglang_neuron/backend/envs.py, sglang_neuron/env_registry.py and its entry in
+  docs/guides/reference-configuration.md) comes from sgl-project/sglang-neuron pull request #11
+  (head 098a6339bbba, not merged upstream), applied unchanged; each file states this in a comment.
 
 -------------------------------------------------------------------------------
 2. SGLang  (Apache License 2.0)
@@ -60,6 +64,12 @@ It contains code adapted from, or written with reference to, the third-party pro
   scripts/api_tests/{ask,common,needle,prefix_cache_test,smoke,task_eval}.py, the repository checks scripts/dev/*,
   the workloads of scripts/run_bench.sh, the test media in assets/ and the evaluation data in data/task_eval/
   (see 7).
+  The decode MoE path for a few rows that runs only the hit local experts
+  (moe_tkg_hits_gpu_path and _hit_expert_batch_gpu_path in sglang_neuron/nki/mimo_v2/moe_expert_kernels.py)
+  is adapted from vllm_neuron/model/mimo_v2/nki_moe_tkg/moe_tkg_hits_batch.py of this repository at commit
+  95d61d8, which vendors the file from vllm-project/vllm-neuron (see 8). pack_hit_experts in
+  sglang_neuron/ops/mimo_v2/moe_experts.py is adapted from vllm_neuron/model/mimo_v2/moe.py of the same commit.
+  Every change is marked "CHANGED".
 
 -------------------------------------------------------------------------------
 7. Test media and evaluation data
@@ -72,3 +82,13 @@ It contains code adapted from, or written with reference to, the third-party pro
   data/task_eval/mmlu_test_200_seed0.jsonl: 200 questions of the MMLU test split (MIT License,
       https://github.com/hendrycks/test), selected with random.Random(0).
   data/natural_prompts.json: 32 prompts written for this project.
+
+-------------------------------------------------------------------------------
+8. vllm-project/vllm-neuron  (Apache License 2.0)
+   https://github.com/vllm-project/vllm-neuron/pull/67  (whn09/vllm-neuron a05ad1837fbf)
+   Copyright Amazon.com, Inc. or its affiliates.
+-------------------------------------------------------------------------------
+  contrib/models/mimo_v2_5/src/kernels/moe_tkg_hits_batch.py (derived from the nkilib all-expert MoE kernel) is
+  the upstream source of moe_tkg_hits_gpu_path and _hit_expert_batch_gpu_path in
+  sglang_neuron/nki/mimo_v2/moe_expert_kernels.py, reached through the copy in the repository listed in 6. The
+  file header names both sources; every change is marked "CHANGED".

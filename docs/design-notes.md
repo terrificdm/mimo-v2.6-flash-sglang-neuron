@@ -10,7 +10,7 @@
 |---|---|
 | 主机 | trn2.48xlarge，Neuron DLAMI（Ubuntu 24.04，Neuron SDK 2.33.1），Neuron 驱动 2.31.8 |
 | 容器 | 官方镜像 `public.ecr.aws/neuron/pytorch-inference-sglang-neuron`（按 digest 固定：SGLang 43881a7、Neuron SDK 2.33.0、Python 3.14、自带的 sglang-neuron 插件），加 openai 2.8.0、torchaudio 2.11.1、decord 0.6.0 三个 PyPI 包（[docker/Dockerfile](../docker/Dockerfile)） |
-| 插件 | sglang-neuron `4e24326` + 本 repo 的 patch（tree 995208da），容器启动时以可编辑方式安装，覆盖镜像自带的插件 |
+| 插件 | sglang-neuron `4e24326` + 本 repo 的 patch（tree 283aae02），容器启动时以可编辑方式安装，覆盖镜像自带的插件 |
 | SGLang | 镜像自带的 43881a7，不改源码；插件通过 SGLang 的平台插件机制接入，个别行为差异用运行时 hook 处理，每个 hook 启动时核对被 hook 函数的源码 |
 | 权重 | Hugging Face 上 XiaomiMiMo/MiMo-V2.6-Flash-MOPD 的固定 revision，原样使用，不做转换 |
 
@@ -60,7 +60,7 @@
 
 ## 7. 精度核对
 
-开发过程中做过的核对。本 release 发布前在本 release 的代码（tree 995208da）上重跑了这些核对（此前已在同一代码上独立
+开发过程中做过的核对。上一版发布前在上一版代码上重跑了这些核对（此前已在同一代码上独立
 复核过的项目没有重复）；下面的数字取自这些运行，逐项的来源见 [results/validation.md](../results/validation.md) 第 3、4、7 节。
 
 - 设备与 FP32 参考、GPU 算法的 CPU 仿真（同一权重）在 48 层上逐层比较：误差比 q95 1.07、q99 1.02（1.0 = 与 GPU 仿真
@@ -86,4 +86,4 @@ benchmark、启动时长、HBM、主机内存的测量也在 [results/](../resul
 | top-p 池 | top 256 | top 256 |
 | 结构化输出等 | 设备 sampler + host 兜底（整步同步） | host 兜底 |
 | DFlash | 8k 可选，收益约 1.15 倍 | 2.0–2.3 倍 |
-| 冷启动 | `1m` 约 1.5 小时 | 约 31 分钟 |
+| 冷启动 | `1m` 约 53 分钟 | 约 31 分钟 |

@@ -48,14 +48,15 @@
   一项变化都会冷编译；改了影响图的参数（用了另一份 serve_args）也会冷编译但仍用同一目录名，这种情况请用新的
   `CACHE_BASE`。
 - 核对 `$RUN_DIR/serve.json` 里的 image、plugin_tree 与 compile_cache 与上次相同。
-- 第一次启动本来就要编译全部图（`1m` 约 1.5 小时）；`scripts/wait_ready.sh` 每 5 分钟打印一次最后一行日志。
+- 第一次启动本来就要编译全部图（`1m` 约 53 分钟）；`scripts/wait_ready.sh` 每 5 分钟打印一次最后一行日志。
 
 ## 6. `1m` 启动时 HBM 不足，或服务中出现 ENOMEM / dmem_alloc 失败
 
-- `1m` 服务期稳态每核余量约 2.49 GiB（ready 时每核最小 3.9224–4.0034 GiB，[limitations.md](limitations.md) 第 1.2 节）。encoder cache
+- 当前版本 `1m` 服务期每核最小可用约 3.75–3.79 GiB，2.5 GiB 是预警线（上一版约 2.49 GiB，上一版 ready 时每核最小
+  3.9224–4.0034 GiB；[limitations.md](limitations.md) 第 1.2 节）。encoder cache
   块数（`SGLANG_NEURON_MIMO_ENC_CACHE_BLOCKS`）、`--max-running-requests`、`--max-total-tokens` 都会吃掉这部分余量；按
   serve_args.json 原样启动。
-- 日志 `[mimo_v2] rank N post-warmup avail mem` 给出每个 rank 预热后的余量，但服务期还会下降约 1.4 GiB（首次出现的
+- 日志 `[mimo_v2] rank N post-warmup avail mem` 给出每个 rank 预热后的余量，但服务期还会下降（上一版实测约 1.4 GiB；首次出现的
   batch / 长度组合装入的程序，实测收敛）。按 neuron-monitor 的服务期读数判断：
 
   ```bash
@@ -103,3 +104,19 @@
 
 - 重启（reboot）后 RAID 没有挂载：`sudo mdadm --assemble --scan && sudo mount -o noatime /dev/md0 /mnt/nvme`（设备名可能是
   `/dev/md127`，用 `cat /proc/mdstat` 查）。实例停止再启动、或换了实例，实例存储上的数据已经没有了，从 README 第 1 步重来。
+
+## 12. 根盘被 `/var/log/kern.log` 与 `/var/log/syslog` 写满
+
+- 现象：根盘可用空间在几小时内降到 0，SSH 能认证但命令不返回；`/var/log/kern.log` 与 `/var/log/syslog` 各有上百 GB，
+  内容是同一份内核 OOM 报告反复出现（"Out of memory and no killable processes"，报告中进程的 `oom_score_adj` 为 −1000）。
+- 原因：某个带内存上限的进程（例如 `systemd-run --user --scope -p MemoryMax=…` 下的工具）超出上限，但它从 SSH 会话继承了
+  sshd 的 `oom_score_adj -1000`（[configuration.md](configuration.md) 第 6 节建议的 sshd drop-in），cgroup 内没有可杀的进程，内核每次重试缺页都写一份
+  完整报告。内核消息由 rsyslog 直接写入这两个文件，不经过 journald 的限流；默认的 logrotate 每周才轮转一次，也没有大小上限。
+- 处理：
+  1. 先结束源头：找到 `memory.events` 中 `oom` 计数在增长、`oom_kill` 不增长的 cgroup，写 `cgroup.kill`
+     （例如 `/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/app.slice/run-*.scope/`）。根盘写满后通常只能重启实例。
+  2. 需要保留诊断信息时，先把两个文件的头部（第一份 OOM 报告之前的部分加第一份报告）和尾部保存到别的盘，再
+     `sudo truncate -s 0 /var/log/kern.log /var/log/syslog`，`sudo systemctl restart rsyslog`。
+  3. 预防：自己启动的长时间任务把 `oom_score_adj` 写回 0（`echo 0 > /proc/self/oom_score_adj`），超出上限时进程会被正常
+     杀掉；给这两个文件的 logrotate 加 `maxsize`，并让 logrotate 每小时检查一次（`logrotate.timer` 的 drop-in
+     `OnCalendar=hourly`）；可以再加一个定期检查根盘可用空间、发现上面这种 cgroup 就结束它的守护进程。

@@ -35,7 +35,7 @@ echo "hits=$n"
 
 # Pinned upstream references a reader needs: Hugging Face revision, sglang-neuron base commit and expected tree,
 # SGLang commit in the base image.
-ALLOWED_HEX='b12f5573350bb1704513fcf119fca48e498b0423 4e2432622bfab2c6663d12286a6813ef1a40bfe6 995208da539cb1e3f013139fda80b6b564e759a9 43881a7'
+ALLOWED_HEX='b12f5573350bb1704513fcf119fca48e498b0423 4e2432622bfab2c6663d12286a6813ef1a40bfe6 283aae025ef454b72d21c523eddb34e415715dc1 995208da539cb1e3f013139fda80b6b564e759a9 43881a7 098a6339bbba 95d61d8 a05ad1837fbf'
 echo "== 2. commit hashes"
 hex=$(grep -rnIoE --exclude-dir=.git --exclude-dir=patches --exclude=SHA256SUMS -- '\b[0-9a-f]{7,40}\b' . | grep -v "^\./$SELF:" \
   | awk -F: -v allow="$ALLOWED_HEX" '{t=$NF; ok=0; n=split(allow, a, " "); for (i = 1; i <= n; i++) if (index(a[i], t) == 1) ok=1}

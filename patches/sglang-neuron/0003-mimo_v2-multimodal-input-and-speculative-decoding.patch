@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Corry K <blueblau@163.com>
-Date: Sat, 12 Dec 2026 12:00:00 +0000
+Date: Sun, 27 Dec 2026 12:00:00 +0000
 Subject: [PATCH 3/4] mimo_v2: multimodal input and speculative decoding
 
 Modules of sglang_neuron/models/mimo_v2 for media input and speculative
@@ -45,15 +45,15 @@ decoding:
 
 diff --git a/sglang_neuron/models/mimo_v2/audio.py b/sglang_neuron/models/mimo_v2/audio.py
 new file mode 100644
-index 0000000..eab0b04
+index 0000000..309f8f3
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/audio.py
 @@ -0,0 +1,957 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""MiMo-V2's two audio towers on the device (P3-T36, D-P3-MM-01): the audio tokenizer encoder (log-mel -> 20-level
++"""MiMo-V2's two audio towers on the device: the audio tokenizer encoder (log-mel -> 20-level
 +RVQ codes) and the audio patch encoder (codes -> LLM embeddings), one graph per mel-segment bucket
 +(``mm_host.AUDIO_SEGMENT_BUCKETS``) that writes the segment's embedding rows into the device encoder cache. Both run on
-+every rank with no collective (D-P3-PLAN-14).
++every rank with no collective.
 +
 +This module is the vLLM port's ``vllm_neuron/model/mimo_v2/audio_encoder.py`` (refs/vllm-neuron-mimo, user patch 0003;
 +its docstring below), taken over with three changes: the attention calls sglang-neuron's copy of the same nkilib
@@ -62,8 +62,8 @@ index 0000000..eab0b04
 +(``MiMoAudioCacheEncoder``) writes with ``index_copy_`` into the host-bound ``enc_cache`` rows ``dst_rows`` (the
 +plugin's flat encoder cache, mm_host) instead of the port's block-indexed buffer. The arithmetic is GPU SGLang 43881a7's
 +(``models/mimo_audio.py``: the tokenizer in BF16 with the quantizer in FP32 on FP32 hidden states, the audio encoder in
-+the model dtype), the CPU reference ``tools/p3ref/audio_ref.py`` ``gpu_emu`` (HF modules in BF16, D-P3-CPU-10), and
-+the segment plan reproduces HF / SGLang ``tokenize_audio_batch`` for one item (the port's D-159).
++the model dtype), a CPU emulation of the GPU path (HF modules in BF16), and
++the segment plan reproduces HF / SGLang ``tokenize_audio_batch`` for one item.
 +
 +The vLLM port's description:
 +
@@ -76,8 +76,8 @@ index 0000000..eab0b04
 +L932-1036. The vLLM GPU port (``vllm/model_executor/models/mimo_audio.py``) has the same
 +arithmetic and calls ``tokenize_audio_batch`` the same way.
 +
-+Two towers, both replicated on every rank (no collectives; serving runs them that way,
-+D-162):
++Two towers, both replicated on every rank (no collectives; serving runs them that way):
++
 +
 +* ``MiMoAudioTokenizerEncoder`` (``audio_tokenizer/model.safetensors``, ``encoder.*``):
 +  log-mel ``[B, n_mels]`` -> conv1 (k3 s1 p1) + GELU -> conv2 (k3 s2 p1) + GELU
@@ -90,7 +90,7 @@ index 0000000..eab0b04
 +  -= codeword (codebooks 1024/1024/256/128 x 17). Convolutions run as matmuls over
 +  shifted / strided slices; attention is ``tokenizer_attention``: ``flash_attention``
 +  (nkilib attention_cte, BF16 Q / K / V / P with FP32 softmax, as the GPU's flash-attn) with
-+  its static causal / sliding-window masks (decisions D-164 / D-165; CPU mode: the kernel's
++  its static causal / sliding-window masks (CPU mode: the kernel's
 +  torch reference).
 +* ``MiMoAudioEncoder`` (main checkpoint ``audio_encoder.*`` + ``speech_embeddings.*``):
 +  codes ``[N, 20]`` gathered into groups of ``group_size`` (4) -> sum of 20 speech
@@ -110,7 +110,7 @@ index 0000000..eab0b04
 +(the longest), and the pooling pad frame is either a copy of the last frame or zero.
 +``plan_audio_segments`` reproduces HF's grouping for one audio item and the host
 +tensors ``conv_mask``/``pool_index``/``pool_scale`` select the matching value, so a
-+single-item call gives HF's codes exactly (decisions D-159). Full segments give 1500
++single-item call gives HF's codes exactly. Full segments give 1500
 +codes, a multiple of ``group_size``, so the audio encoder can run per segment and its
 +groups are the same as HF's per-item grouping (last group padded with the last code).
 +
@@ -118,12 +118,12 @@ index 0000000..eab0b04
 +``MelSpectrogram`` power 1, center, ``log(clip(x, 1e-7))``); serving uses the vLLM
 +processor itself.
 +
-+Serving (T41, decisions D-162..D-165): ``MiMoAudioCacheEncoder`` is one graph per segment
++Serving: ``MiMoAudioCacheEncoder`` is one graph per segment
 +bucket -- tokenizer, RVQ, audio encoder, and the scatter of the item's embedding rows
-+into the runner's on-device encoder cache (the vision tower's contract, D-147). Both
++into the runner's on-device encoder cache (the vision tower's contract). Both
 +towers run in BF16 with the RVQ in FP32 -- the vLLM GPU dtype path (``mimo_audio.py``: the
 +tokenizer ``.to(bfloat16)``, ``quantizer.float()`` on ``hidden_states.float()``; the audio
-+encoder in the model dtype; decisions D-165) -- replicated on every rank with no collectives; the runner
++encoder in the model dtype) -- replicated on every rank with no collectives; the runner
 +compiles it as an auxiliary encoder tower (``get_aux_encoder_attrs``) and the worker
 +warms up every bucket. ``plan_audio_cache_writes`` builds the per-segment host inputs
 +of one item; a long item takes one call per segment, so the audio length is limited
@@ -385,10 +385,10 @@ index 0000000..eab0b04
 +    ``[i - window, i]`` (``window > 0``, the hybrid window layers) or ``[0, i]`` (``window`` -1).
 +
 +    ``flash_attention`` (nkilib attention_cte: Q / K / V / P in BF16, FP32 scores and
-+    softmax -- the arithmetic of the GPU's ``flash_attn_varlen_func``, D-165) with
++    softmax -- the arithmetic of the GPU's ``flash_attn_varlen_func``) with
 +    ``causal_mask=True`` and, for window layers, ``sliding_window = window + 1``: the kernel's
 +    static causal / SWA masks, which skip the fully masked key tiles and need no per-query
-+    bounds (with bounds the kernel needs ``n`` a multiple of 128, D-164). CPU mode: the
++    bounds (with bounds the kernel needs ``n`` a multiple of 128). CPU mode: the
 +    kernel's torch reference with the same masks."""
 +    from sglang_neuron.diffusion.vn.functional.attention.attention_cte import flash_attention
 +
@@ -677,7 +677,7 @@ index 0000000..eab0b04
 +
 +class RowShardedLinear(nn.Module):
 +    """An ``nn.Linear`` whose rank holds the row shard ``[out / tp, in]`` of its weight and all-gathers the whole weight
-+    over ``group`` right before the matmul (D-P3-MM-05: the values and the arithmetic of the replicated layer, 1 / tp of
++    over ``group`` right before the matmul (the values and the arithmetic of the replicated layer, 1 / tp of
 +    its HBM). ``bias`` stays whole."""
 +
 +    def __init__(self, linear: nn.Linear, group, rank: int):
@@ -953,7 +953,7 @@ index 0000000..eab0b04
 +
 +
 +# =============================================================================
-+# Section 7: serving -- on-device encoder cache (T41, decisions D-162..D-165)
++# Section 7: serving -- on-device encoder cache
 +# =============================================================================
 +def plan_segments(tokenizer_spec: AudioTokenizerSpec, encoder_spec: AudioEncoderSpec, mel: torch.Tensor,
 +                  first_row: int, scratch_row: int, buckets=AUDIO_SEGMENT_BUCKETS) -> list:
@@ -1008,13 +1008,13 @@ index 0000000..eab0b04
 +    return [torch.as_tensor(m).to(torch.float32) for m in audio_features]
 diff --git a/sglang_neuron/models/mimo_v2/dflash.py b/sglang_neuron/models/mimo_v2/dflash.py
 new file mode 100644
-index 0000000..5da6c2b
+index 0000000..68dbd63
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/dflash.py
 @@ -0,0 +1,527 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""MiMo-V2's DFlash draft (the checkpoint's ``dflash/`` folder) in the target's own programs (P3-T34, D-P3-DFL-01;
-+contract G3-dfl): ``--speculative-algorithm DFLASH`` with a block of 8 (7 drafts a step).
++"""MiMo-V2's DFlash draft (the checkpoint's ``dflash/`` folder) in the target's own programs:
++ ``--speculative-algorithm DFLASH`` with a block of 8 (7 drafts a step).
 +
 +The draft is GPU SGLang 43881a7's DFlashDraftModel (models/dflash.py) as DFlashWorkerV2 runs it
 +(speculative/dflash_worker_v2.py), on this rank's share of the attention TP group:
@@ -1027,7 +1027,7 @@ index 0000000..5da6c2b
 +               a per-head sink logit; o_proj; post_attention_layernorm (fused add); SiLU MLP
 +    drafts = greedy(lm_head(norm(x + residual))) of block rows 1 .. 7
 +
-+with the gpu_emu dtype path of tools/p3ref/DTYPES.md (bfloat16 linear layers with FP32 sums, RMSNorm in FP32 rounded
++with the GPU's dtype path (bfloat16 linear layers with FP32 sums, RMSNorm in FP32 rounded
 +once, RoPE in FP32 from FP32 tables rounded once, FP32 scores and softmax with the bfloat16-rounded probabilities times
 +V); RoPE is neox on the first ``rope_dim`` (64) dims, theta 1e4. The embedding table and the LM head are the target
 +graph's.
@@ -1143,7 +1143,7 @@ index 0000000..5da6c2b
 +
 +
 +def rope_tables(max_positions: int, rope_dim: int, theta: float):
-+    """FP32 cos / sin [max_positions, rope_dim / 2] as tools/p3ref/dflash_ref.rope computes them: the inverse
++    """FP32 cos / sin [max_positions, rope_dim / 2] as the GPU computes them: the inverse
 +    frequencies in FP64, the angles and their cos / sin in FP32."""
 +    inv = 1.0 / (theta ** (torch.arange(0, rope_dim, 2, dtype=torch.float64) / rope_dim))
 +    ang = (torch.arange(max_positions, dtype=torch.float64)[:, None] * inv[None]).float()
@@ -1153,7 +1153,7 @@ index 0000000..5da6c2b
 +# ----------------------------------------------------------------------------- the stages (tensors only)
 +
 +def as_fp32(x: torch.Tensor) -> torch.Tensor:
-+    """model.as_fp32: a bfloat16 result read as FP32 with its rounding kept (D-P1-L6-09); exact on FP32 input that
++    """model.as_fp32: a bfloat16 result read as FP32 with its rounding kept; exact on FP32 input that
 +    holds bfloat16 values."""
 +    return mimo_attention.round_to_bf16(x.to(torch.float32))
 +
@@ -1541,12 +1541,12 @@ index 0000000..5da6c2b
 +            "spec_bonus": flat.index_select(0, select)}
 diff --git a/sglang_neuron/models/mimo_v2/encoder_cache.py b/sglang_neuron/models/mimo_v2/encoder_cache.py
 new file mode 100644
-index 0000000..c9cada4
+index 0000000..2d2657d
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/encoder_cache.py
 @@ -0,0 +1,612 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""MiMo-V2's multimodal runtime (P3-T36, D-P3-MM-01): the vision tower and the two audio towers on the device, the
++"""MiMo-V2's multimodal runtime: the vision tower and the two audio towers on the device, the
 +device encoder cache they write, and the prefill chunk's ``mm_rows``.
 +
 +A launch with ``--enable-multimodal`` (config name suffix ``-mm``) builds the prefill graph with ``mm_rows = R``
@@ -1554,10 +1554,10 @@ index 0000000..c9cada4
 +host, which:
 +
 +* holds the towers (models/mimo_v2/vision.py, audio.py; on a TP > 1 server each rank holds row shards of their matmul
-+  weights, which the graphs all-gather, D-P3-MM-05) and the encoder cache ``enc_cache``
++  weights, which the graphs all-gather) and the encoder cache ``enc_cache``
 +  [R, H] BF16 on the device: ``capacity_blocks`` blocks of mm_host.BLOCK_ROWS rows for the media, then
 +  ``SCRATCH_BLOCKS`` blocks the padding rows of a call write;
-+* compiles one graph per vision patch bucket and per audio segment bucket (the frozen buckets of D-P3-CPU-10), warmed
++* compiles one graph per vision patch bucket and per audio segment bucket (the frozen buckets of the development notes), warmed
 +  after the prefill family (``warmup``), each a model execution of the program-switch fence;
 +* before every prefill chunk (``prepare_chunk``): maps the request's media items (SGLang's MultimodalDataItems, one per
 +  modality) to media units (one image, video or audio clip each, its embedding rows the positions of its spans in
@@ -1575,7 +1575,7 @@ index 0000000..c9cada4
 +scheduler, ``check_limits`` from sglang_patches/mimo_v2_multimodal.py);
 +SGLANG_NEURON_MIMO_ENC_DUMP=<dir> (DEBUG: after each unit's encoding rank 0 reads its rows back and writes
 +``<dir>/<rid>/<modality><index>.safetensors``); SGLANG_NEURON_MIMO_ENC_INJECT=<dir> (DEBUG, the ASR judge's GPU-path
-+and FP32 runs, D-P3-ORCH-04: an audio unit of a request whose ``<dir>/<rid>.safetensors`` exists takes that file's
++and FP32 runs: an audio unit of a request whose ``<dir>/<rid>.safetensors`` exists takes that file's
 +``embeddings`` [rows, H] instead of the device audio towers' output).
 +"""
 +
@@ -1608,7 +1608,7 @@ index 0000000..c9cada4
 +
 +def capacity_blocks(context_length: int, environ=os.environ) -> int:
 +    """The encoder cache's media blocks: SGLANG_NEURON_MIMO_ENC_CACHE_BLOCKS, else the blocks of the context up to
-+    DEFAULT_MAX_ITEM_BLOCKS (one largest item, D-P3-PLAN-14). At least the blocks of the largest vision call."""
++    DEFAULT_MAX_ITEM_BLOCKS (one largest item). At least the blocks of the largest vision call."""
 +    raw = str(environ.get(ENC_CACHE_BLOCKS_ENV, "") or "").strip()
 +    floor = SCRATCH_BLOCKS
 +    if raw:
@@ -1629,7 +1629,7 @@ index 0000000..c9cada4
 +
 +
 +def multimodal_enabled(server_args) -> bool:
-+    """Whether the launch serves media: an explicit --enable-multimodal (D-P3-MM-01 (2)); without it the graphs are the
++    """Whether the launch serves media: an explicit --enable-multimodal; without it the graphs are the
 +    text graphs and media requests are refused as before."""
 +    return bool(getattr(server_args, "enable_multimodal", None)) if server_args is not None else False
 +
@@ -1842,7 +1842,7 @@ index 0000000..c9cada4
 +        if missing or unexpected:
 +            raise RuntimeError(f"audio tower weights: missing {missing[:8]}, unexpected {unexpected[:8]}")
 +        if self.tp > 1:
-+            # D-P3-MM-05: every rank holds row shards of the towers' matmul weights, the graphs gather them
++            # every rank holds row shards of the towers' matmul weights, the graphs gather them
 +            from sglang_neuron.parallel import groups
 +
 +            group = groups.get_neuron_attn_tp_group()
@@ -2159,14 +2159,14 @@ index 0000000..c9cada4
 +    return MiMoMultimodalRuntime
 diff --git a/sglang_neuron/models/mimo_v2/mm_host.py b/sglang_neuron/models/mimo_v2/mm_host.py
 new file mode 100644
-index 0000000..4d19af8
+index 0000000..a8432ca
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/mm_host.py
 @@ -0,0 +1,283 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""MiMo-V2 multimodal host glue: media items in a prompt -> encoder batches and the prefill graph's ``mm_rows``.
 +
-+Pure host logic (no device graph, no torch import at module load); the rules are D-P3-CPU-08:
++Pure host logic (no device graph, no torch import at module load); the rules are the development notes:
 +
 +* SGLang's ``MiMoV2Processor`` runs in the tokenizer process. Its output for a request is the padded ``input_ids``
 +  (each media placeholder token replaced by the item's pad value, derived from the item hash, so the radix tree keys a
@@ -2176,12 +2176,12 @@ index 0000000..4d19af8
 +* Encoder units: a vision item is encoded in calls of whole temporal groups (``grid_t`` groups of ``grid_h * grid_w``
 +  patches) packed in order up to the largest vision bucket (32768 patches); an audio item in segments of at most 6000
 +  mel frames (``audio_segment_size``). Each call runs the smallest bucket that holds it (``VISION_BUCKETS`` /
-+  ``AUDIO_SEGMENT_BUCKETS``, the frozen list of D-P3-CPU-10). A vision call of ``p`` patches yields ``p / 4`` rows
++  ``AUDIO_SEGMENT_BUCKETS``, the frozen list of the development notes). A vision call of ``p`` patches yields ``p / 4`` rows
 +  (2 x 2 spatial merge).
 +* The device encoder cache ``enc_cache`` holds ``capacity_blocks`` blocks of ``BLOCK_ROWS`` (512) rows. An item takes
 +  ``ceil(rows / 512)`` whole blocks, any free ones (the lowest first, not necessarily contiguous: the encoder graphs
 +  write and the prefill graph reads the cache row by row, so an item's row k lives at row k % 512 of its
-+  (k // 512)-th block and a fragmented cache never refuses an item that its free blocks hold; p3-mm r2, AGG-MM-R1-01).
++  (k // 512)-th block and a fragmented cache never refuses an item that its free blocks hold).
 +  An item larger than ``max_item_blocks`` blocks (default 224, 114,688 rows, the vLLM port's 1m limit) is refused with
 +  HTTP 400 (``ItemTooLarge``, a ValueError) and the server keeps serving; so is a request whose items that one prefill
 +  chunk can reach hold more blocks together than the cache (``max_window_blocks``): a chunk's items are all cached at
@@ -2448,12 +2448,12 @@ index 0000000..4d19af8
 +    return capacity_blocks * BLOCK_ROWS
 diff --git a/sglang_neuron/models/mimo_v2/mtp.py b/sglang_neuron/models/mimo_v2/mtp.py
 new file mode 100644
-index 0000000..745a065
+index 0000000..d2ec525
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/mtp.py
 @@ -0,0 +1,264 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""MiMo-V2's MTP layers as the EAGLE draft of the target's own graphs (P3-T29, D-P3-MTP-01; contract G3-mtp).
++"""MiMo-V2's MTP layers as the EAGLE draft of the target's own graphs.
 +
 +One MTP layer is GPU SGLang 43881a7's MiMoV2ModelNextN over one MiMoV2MTPLayer (models/mimo_v2_nextn.py :155-216),
 +on this rank's share of the attention TP group:
@@ -2718,12 +2718,12 @@ index 0000000..745a065
 +        return mimo_weights.hf_weight_mappings(self.specs)
 diff --git a/sglang_neuron/models/mimo_v2/spec_math.py b/sglang_neuron/models/mimo_v2/spec_math.py
 new file mode 100644
-index 0000000..7600998
+index 0000000..c1c0f9c
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/spec_math.py
 @@ -0,0 +1,77 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""The acceptance rule of MiMo-V2's EAGLE verify (P3-T29, D-P3-MTP-01; contract G3-mtp#2 and #4), in the graph and on
++"""The acceptance rule of MiMo-V2's EAGLE verify, in the graph and on
 +the host.
 +
 +A verify step gives each request ``S = k + 1`` rows: row 0 is its bonus token (the last step's sample) at its committed
@@ -2737,7 +2737,7 @@ index 0000000..7600998
 +draft (EAGLE topk 1), sampling ``x_j ~ q_j`` and accepting iff ``x_j == d`` accepts with probability ``q_j(d)`` and, on
 +a rejection, leaves ``x_j`` distributed as ``q_j`` restricted to the other tokens, renormalized: the residual
 +``(q_j - e_d)_+``. That is target-only rejection sampling (SGLang's tree_speculative_sampling_target_only with a chain
-+draft), whose first emitted token has the distribution ``q_j`` of a step without speculation (D-P3-CPU-06 (1)); the
++draft), whose first emitted token has the distribution ``q_j`` of a step without speculation; the
 +draws are the device sampler's own, keyed by the row's position, so a row's draw is the one a decode step at that
 +position makes.
 +
@@ -2801,12 +2801,12 @@ index 0000000..7600998
 +    return out
 diff --git a/sglang_neuron/models/mimo_v2/spec_runtime.py b/sglang_neuron/models/mimo_v2/spec_runtime.py
 new file mode 100644
-index 0000000..1539948
+index 0000000..f35ed15
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/spec_runtime.py
 @@ -0,0 +1,73 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""The decode family of a MiMo-V2 EAGLE or DFLASH launch (P3-T29, D-P3-MTP-01; P3-T34, D-P3-DFL-01): the verify graphs
++"""The decode family of a MiMo-V2 EAGLE or DFLASH launch: the verify graphs
 +the speculative worker runs (under DFLASH ``S`` is the DFlash block, 8, and the program drafts the block's 7 tokens
 +before it verifies them).
 +
@@ -2833,7 +2833,7 @@ index 0000000..1539948
 +
 +def verify_width(server_args) -> int:
 +    """S, the rows a request verifies: k + 1 under EAGLE (--speculative-num-steps k), the DFlash block (8) under
-+    DFLASH (D-P3-DFL-01 (5))."""
++    DFLASH."""
 +    from sglang_neuron.models.mimo_v2 import config
 +
 +    return config.speculative_width(server_args)
@@ -2850,7 +2850,7 @@ index 0000000..1539948
 +    """NeuronModelRuntime whose decode family warms the verify and paused graphs (module docstring).
 +
 +    ``host_input_ids``: a verify step's inputs (its rows' ids, positions and slots) are built on the host by the worker
-+    (spec_worker.py), under the overlap schedule from the previous step's lagged readback (D-P3-MTP-02); so an
++    (spec_worker.py), under the overlap schedule from the previous step's lagged readback; so an
 +    asynchronous decode has no fixed-width device token I/O, and its graphs are the synchronous launch's."""
 +
 +    host_input_ids = True
@@ -2880,13 +2880,13 @@ index 0000000..1539948
 +        return out
 diff --git a/sglang_neuron/models/mimo_v2/spec_worker.py b/sglang_neuron/models/mimo_v2/spec_worker.py
 new file mode 100644
-index 0000000..6501600
+index 0000000..70a936f
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/spec_worker.py
 @@ -0,0 +1,870 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""MiMo-V2's EAGLE (MTP) speculative worker on an aggregated server (P3-T29 / P3-T30, D-P3-MTP-01 / D-P3-MTP-02;
-+contract G3-mtp): SGLang's spec-v2 worker interface (``forward_batch_generation``) over the MiMo graphs, whose programs
++"""MiMo-V2's EAGLE (MTP) speculative worker on an aggregated server:
++ SGLang's spec-v2 worker interface (``forward_batch_generation``) over the MiMo graphs, whose programs
 +run the target and the MTP draft together (models/mimo_v2/sglang_model.MiMoSampledExecution, models/mimo_v2/mtp.py).
 +
 +* An extend batch (a prefill chunk, one request) runs through the target worker as any prefill; its program also drafts
@@ -2910,7 +2910,7 @@ index 0000000..6501600
 +  after the step (SGLang advances it over the emitted run). The device's next drafts stand when the host's run is the
 +  device's (same length, same last token).
 +
-+Two schedules (D-P3-MTP-02):
++Two schedules:
 +
 +* synchronous (``--disable-overlap-schedule``): SGLang processes each step before the next; a step is read as it
 +  returns, and the next one takes its inputs from SGLang's batch (``seq_lens``, and the draft input this worker
@@ -2926,13 +2926,13 @@ index 0000000..6501600
 +  token, with no draft. The graphs are the synchronous worker's (spec_runtime.MiMoSpecRuntime.host_input_ids), so both
 +  schedules emit the same tokens.
 +
-+Under ``--speculative-algorithm DFLASH`` (P3-T34, D-P3-DFL-01 (6)) the same worker runs the DFlash programs
++Under ``--speculative-algorithm DFLASH`` the same worker runs the DFlash programs
 +(sglang_model.MiMoSampledExecution): ``S`` is the DFlash block (8, k = 7), and a verify step's program drafts its block
 +from the bonus token itself, so any request with a bonus drafts (the last step's drafts are not inputs; ``spec_drafts``
 +holds the step's own); a grammar request drafts nothing (its run would need the step's device drafts on the host,
-+GAP-DFL-GRAMMAR) and FORCE_DRAFT is refused.
++the development notes) and FORCE_DRAFT is refused.
 +
-+``SGLANG_NEURON_MIMO_FORCE_DRAFT=1`` (a benchmark switch, D-P3-PLAN-37 / D-P3-MTP-03): a request whose sampling
++``SGLANG_NEURON_MIMO_FORCE_DRAFT=1`` (a benchmark switch): a request whose sampling
 +``custom_params`` hold ``mimo_force_draft`` (the token ids of its reference continuation, the first being the token after
 +the prompt) is teacher-forced: its first token, its bonus tokens and its drafts are the reference's and every draft is
 +accepted, so its verify rows lie on the reference's positions; the server emits the reference. Requests without the key
@@ -2956,7 +2956,7 @@ index 0000000..6501600
 +FORCE_DRAFT_KEY = "mimo_force_draft"
 +# a verify program's outputs beyond the sampler's (sglang_model.MiMoSampledExecution._draft)
 +SPEC_KEYS = ("spec_accept", "spec_drafts", "spec_bonus")
-+# the forward calls an extend's kept step waits for its request's first verify before it is dropped (D-P3-MTP-02 (5))
++# the forward calls an extend's kept step waits for its request's first verify before it is dropped
 +EXTEND_TTL = 8
 +
 +
@@ -3331,7 +3331,7 @@ index 0000000..6501600
 +        self._init_state()
 +        logger.info("[mimo_v2] %s worker: k=%d (%d verify rows a request), drafting paused from %d requests, %s",
 +                    self.algorithm, self.k, self.width, self.pause_batch,
-+                    "overlap schedule (lagged readback, D-P3-MTP-02)" if self.overlap else "synchronous")
++                    "overlap schedule (lagged readback)" if self.overlap else "synchronous")
 +
 +    def _init_state(self) -> None:
 +        self.steps = 0
@@ -3504,7 +3504,7 @@ index 0000000..6501600
 +                step, row = kept
 +                out.append(step.source(row))
 +                continue
-+            # no kept step (D-P3-MTP-02 (4)): SGLang's committed length and the last output token, no draft
++            # no kept step: SGLang's committed length and the last output token, no draft
 +            self.uncarried += 1
 +            if self._log_rank and (self.uncarried == 1 or self.uncarried % 1000 == 0):
 +                logger.info("[mimo_v2] EAGLE overlap: %d verify inputs from SGLang's committed lengths (no kept step)",
@@ -3535,7 +3535,7 @@ index 0000000..6501600
 +        pool_idx = batch.req_pool_indices.to("cpu", torch.int64).reshape(-1)[:n]
 +        _bind_grammars(batch)
 +        fallback = host_fallback.fallback_rows(batch.sampling_info) if host_fallback.serves() else []
-+        # DFLASH: a grammar request drafts nothing (D-P3-DFL-01 (6)); EAGLE verifies its drafts on the host row by row
++        # DFLASH: a grammar request drafts nothing; EAGLE verifies its drafts on the host row by row
 +        chained = set() if self.inline_drafts else set(_grammar_chain_rows(batch.sampling_info, fallback))
 +        forced = {}
 +        if self.force_draft:
@@ -3642,7 +3642,7 @@ index 0000000..6501600
 +                               f"past its {int(allocated)} allocated KV positions")
 +
 +    def _note_mode(self, kind: str, n: int) -> None:
-+        """Log each change between drafting and paused (G3-mtp#5: the log shows the drafting state of each batch
++        """Log each change between drafting and paused (the log shows the drafting state of each batch
 +        size)."""
 +        from sglang_neuron.models.mimo_v2 import spec_runtime
 +
@@ -3756,16 +3756,16 @@ index 0000000..6501600
 +                grammars[i].rollback(1)
 diff --git a/sglang_neuron/models/mimo_v2/vision.py b/sglang_neuron/models/mimo_v2/vision.py
 new file mode 100644
-index 0000000..4df31fb
+index 0000000..9c3a185
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/vision.py
 @@ -0,0 +1,504 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""MiMo-V2's vision tower on the device (P3-T36, D-P3-MM-01): one graph per patch bucket (``mm_host.VISION_BUCKETS``)
++"""MiMo-V2's vision tower on the device: one graph per patch bucket (``mm_host.VISION_BUCKETS``)
 +that encodes a packed call of frame groups and writes its merged rows into the device encoder cache.
 +
-+The arithmetic is GPU SGLang 43881a7's ``models/mimo_vl.py`` MiMoVisionTransformer on the GPU's dtype path, the CPU
-+reference ``tools/p3ref/vision_ref.py`` ``gpu_emu`` (D-P3-CPU-10, DTYPES.md):
++The arithmetic is GPU SGLang 43881a7's ``models/mimo_vl.py`` MiMoVisionTransformer on the GPU's dtype path, checked against a
++CPU emulation of that path:
 +
 +* patch embed (Conv3d with kernel = stride, a matmul over ``C * T * P * P`` = 1536 values), 28 blocks, merger;
 +* a block: RMSNorm (FP32, times the FP32 weight, one rounding) -> attention -> residual add (BF16) -> RMSNorm ->
@@ -3773,7 +3773,7 @@ index 0000000..4df31fb
 +* attention: 32 query heads over 8 KV heads, head_dim 64, scale 64^-0.5, 2D RoPE on all 64 dims (FP32, q / k rounded
 +  to BF16); the ``fullatt_block_indexes`` blocks (0, 9, 18, 27) attend to their whole frame group without a sink
 +  (nkilib attention_cte with per-query key bounds); the others attend to ``|i - j| <= 64`` inside the frame group with
-+  a per-head sink as FA3 takes it (one more logit in the softmax denominator, no value, D-P3-CPU-10 (3); the
++  a per-head sink as FA3 takes it (one more logit in the softmax denominator, no value; the
 +  checkpoint's HF code and the vLLM port add the sink to the frame group's key 0 instead): BF16 q / k / v, FP32
 +  scores and softmax, the unnormalized probabilities rounded to BF16 times V with FP32 sums, divided by the FP32 row
 +  sum, one rounding;
@@ -3792,9 +3792,9 @@ index 0000000..4df31fb
 +16384, 32768 on TP 64): rank r owns rows ``[r m, (r + 1) m)``; the per-row work runs on the shard, attention
 +all-gathers K / V, the column-order switches all-gather ``x``, and the merged rows are all-gathered at the end, so
 +every rank writes the whole call into its own copy of the encoder cache. Other buckets (1024 on TP 64) run replicated.
-+Each rank uploads only its own pixel rows (``pixels`` holds ``m`` rows). Weights (D-P3-MM-05): on a TP > 1 server every
++Each rank uploads only its own pixel rows (``pixels`` holds ``m`` rows). Weights: on a TP > 1 server every
 +rank holds a row shard of each matmul weight (shard_state / shard_weights) and each graph all-gathers the whole weight
-+right before its matmul, so the values and the arithmetic are those of the replicated tower (D-P3-PLAN-14's
++right before its matmul, so the values and the arithmetic are those of the replicated tower ('s
 +replication) while a rank keeps 1 / TP of the 1.36 GiB; norms, biases and sinks are on every rank.
 +"""
 +
@@ -3808,7 +3808,7 @@ index 0000000..4df31fb
 +
 +DTYPE = torch.bfloat16
 +WINDOW_ALIGN = 64
-+# attention_cte reads the per-query bounds in 128-row query groups (the vLLM port's D-164): the query count of every
++# attention_cte reads the per-query bounds in 128-row query groups (as in the vLLM port): the query count of every
 +# call must be a multiple of this
 +FLASH_Q_GROUP = 128
 +
@@ -3875,7 +3875,7 @@ index 0000000..4df31fb
 +# ------------------------------------------------------------------------------------------------ arithmetic
 +
 +def as_fp32(x: torch.Tensor) -> torch.Tensor:
-+    """A BF16 result read as FP32 with its rounding kept (model.as_fp32, D-P1-L6-09)."""
++    """A BF16 result read as FP32 with its rounding kept (model.as_fp32)."""
 +    from sglang_neuron.ops.mimo_v2.attention import round_to_bf16
 +
 +    return round_to_bf16(x.to(torch.float32))
@@ -4266,19 +4266,19 @@ index 0000000..4df31fb
 +    return [(next(b for b in sorted(buckets) if b >= u), us, os_) for us, os_, u in calls]
 diff --git a/sglang_neuron/models/mimo_v2/weights_dflash.py b/sglang_neuron/models/mimo_v2/weights_dflash.py
 new file mode 100644
-index 0000000..3fb610d
+index 0000000..0c9b314
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/weights_dflash.py
 @@ -0,0 +1,108 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""The weight mapping of MiMo-V2's DFlash draft (the checkpoint's ``dflash/`` folder, dflash_draft_model.safetensors;
-+P3-T34, D-P3-DFL-01): every parameter of models/mimo_v2/dflash.DFlashDrafter by name, with its checkpoint keys and the
++the development notes): every parameter of models/mimo_v2/dflash.DFlashDrafter by name, with its checkpoint keys and the
 +transform that builds a rank's tensor, ``x @ weight`` layouts as models/mimo_v2/weights.py builds them.
 +
 +The draft is GPU SGLang 43881a7's DFlashDraftModel (models/dflash.py) on attention TP ``tp``, every tensor bfloat16:
 +
 +* ``fc`` (``[H, n H]`` out, in) split by its output columns: rank ``r`` holds columns ``[r H / tp, (r + 1) H / tp)``
-+  as ``[n H, H / tp]`` (the drafter all-gathers the outputs, D-P3-DFL-01 (3)); ``hidden_norm`` and ``norm`` on every
++  as ``[n H, H / tp]`` (the drafter all-gathers the outputs); ``hidden_norm`` and ``norm`` on every
 +  rank;
 +* each layer's attention: the query head(s) of the rank (``q_proj`` rows ``[r h D, (r + 1) h D)``, h = heads / tp),
 +  the one KV head it reads (``k_proj`` / ``v_proj`` rows of head ``r h // (heads / kv_heads)``, replicated when
@@ -4380,13 +4380,13 @@ index 0000000..3fb610d
 +    return {spec.name: spec for spec in specs}
 diff --git a/sglang_neuron/models/mimo_v2/weights_mtp.py b/sglang_neuron/models/mimo_v2/weights_mtp.py
 new file mode 100644
-index 0000000..f57c4ad
+index 0000000..36557a0
 --- /dev/null
 +++ b/sglang_neuron/models/mimo_v2/weights_mtp.py
 @@ -0,0 +1,91 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""The weight mapping of MiMo-V2's MTP layers (``model.mtp.layers.<i>.*``, the checkpoint's model_mtp.safetensors;
-+P3-T29, D-P3-MTP-01): every parameter of models/mimo_v2/mtp.MtpDrafter by name, with its checkpoint keys and the
++the development notes): every parameter of models/mimo_v2/mtp.MtpDrafter by name, with its checkpoint keys and the
 +transform that builds a rank's tensor, in the layouts models/mimo_v2/weights.py builds for the text backbone.
 +
 +An MTP layer is GPU SGLang 43881a7's MiMoV2MTPLayer inside MiMoV2ModelNextN (models/mimo_v2_nextn.py):
