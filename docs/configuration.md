@@ -99,18 +99,19 @@ sglang-neuron checkout 的 `docs/guides/reference-configuration.md`；只用于�
   开始到 "The server is fired up and ready to roll!"，含容器创建、插件安装和 SGLang warmup（[results/bench_summary.md](../results/bench_summary.md)
   第 3 节）。其余各行是发布的代码在与 `docker/Dockerfile` 指令相同的镜像上、每个配置从空编译缓存各启动一次的读数，从启动
   server 容器到 ready。命中缓存的两个读数没有在发布的 patch 上重测，取自测量用代码上同一配置的会话；测量用代码与发布的
-  patch 编译出的设备程序逐程序相同。
+  patch 编译出的设备程序逐程序相同。每行的来源文件写在"来源"列；空缓存各行的起止时刻与口径在
+  [results/bench/cold_start.json](../results/bench/cold_start.json)。
 
-  | 配置 | 空缓存（冷编译） | 命中缓存 |
-  |---|---|---|
-  | `1m`，MTP k = 3 | 3170 s（约 53 分钟） | 2847 s（约 47 分钟） |
-  | `1m`，无投机（`--spec off`） | 3024 s（约 50 分钟） | — |
-  | `8k`，MTP k = 3 | 3050 s（约 51 分钟） | 2754 s（约 46 分钟） |
-  | `8k`，MTP k = 2 | 3026 s（约 50 分钟） | — |
-  | `8k`，MTP k = 1 | 2966 s（约 49 分钟） | — |
-  | `8k`，DFlash | 3031 s（约 51 分钟） | — |
-  | `8k`，无投机 | 2962 s（约 49 分钟） | — |
-  | `8k-host` | 2786 s（约 46 分钟） | — |
+  | 配置 | 空缓存（冷编译） | 命中缓存 | 来源 |
+  |---|---|---|---|
+  | `1m`，MTP k = 3 | 3170 s（约 53 分钟） | 2847 s（约 47 分钟） | [cold_start.json](../results/bench/cold_start.json)（`1m` `mtp3`，演练）；[1m-mtp3.summary.json](../results/bench/1m-mtp3.summary.json) |
+  | `1m`，无投机（`--spec off`） | 3024 s（约 50 分钟） | — | [cold_start.json](../results/bench/cold_start.json)（`1m` `off`） |
+  | `8k`，MTP k = 3 | 3050 s（约 51 分钟） | 2754 s（约 46 分钟） | [cold_start.json](../results/bench/cold_start.json)（`8k` `mtp3`，演练）；[8k-mtp3.summary.json](../results/bench/8k-mtp3.summary.json) |
+  | `8k`，MTP k = 2 | 3026 s（约 50 分钟） | — | [cold_start.json](../results/bench/cold_start.json)（`8k` `mtp2`） |
+  | `8k`，MTP k = 1 | 2966 s（约 49 分钟） | — | [cold_start.json](../results/bench/cold_start.json)（`8k` `mtp1`） |
+  | `8k`，DFlash | 3031 s（约 51 分钟） | — | [cold_start.json](../results/bench/cold_start.json)（`8k` `dflash`） |
+  | `8k`，无投机 | 2962 s（约 49 分钟） | — | [cold_start.json](../results/bench/cold_start.json)（`8k` `off`） |
+  | `8k-host` | 2786 s（约 46 分钟） | — | [cold_start.json](../results/bench/cold_start.json)（`8k-host` `off`） |
 - 缓存与权重都在实例存储 NVMe 上，实例停止（或 Capacity Block 结束、换实例）即丢失；要保留时先复制到 EBS / S3。在另一台
   实例上复用编译缓存没有验证过。
 

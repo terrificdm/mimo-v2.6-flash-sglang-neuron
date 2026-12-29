@@ -76,9 +76,9 @@ HBM 门槛在当前版本上按同样的判据复核通过。
 - DFlash：`1m` 下 DFlash 的 KV 每核约 2.9 GiB，超过余量，没有验证。
 - MTP k = 1、2：没有在 `1m` 上验证（`8k` 提供；验证运行在 `8k` 上带多模态从空缓存启动了 k = 1、2，[results/validation.md](../results/validation.md) 第 1、3 节）。
 - `1m` 无投机（`--spec off`）提供。当前版本带多模态的空缓存启动 3024 s（从启动 server 容器到 ready，[configuration.md](configuration.md)
-  第 5 节）。验证运行（上一版）做了它带多模态的空缓存启动（ready 5194 s，服务期每核最小 4.1454 GiB）与功能冒烟
-  （smoke、API smoke 22/22、测试媒体问答 8/8）；精度、长上下文与长时负载的验证只在 `1m` 的 MTP k = 3 上做
-  （[results/validation.md](../results/validation.md) 第 1、3 节）。
+  第 5 节，[results/bench/cold_start.json](../results/bench/cold_start.json)）。验证运行（上一版）做了它带多模态的空缓存
+  启动（ready 5194 s，服务期每核最小 4.1454 GiB）与功能冒烟（smoke、API smoke 22/22、测试媒体问答 8/8）；精度、长上下文
+  与长时负载的验证只在 `1m` 的 MTP k = 3 上做（[results/validation.md](../results/validation.md) 第 1、3 节）。
 
 ## 2. 多模态
 
@@ -224,8 +224,8 @@ GPU 上的 SGLang 不开 deterministic 模式时同样不保证下面几项；�
 - FP8 prefill：上一版实测 2048 token 的 prefill TTFT 是 BF16 权重同一配置的约 1.52 倍（975.5 对 642.0 ms，
   [results/validation.md](../results/validation.md) 第 6 节）。
 - DFlash 吞吐（第 5 节）；host 兜底请求的混合负载代价与结构化输出进入阻塞（第 3.3 节，未在这份代码上测量）。
-- 冷启动：第一次启动要编译全部图，`1m` 约 53 分钟（3170 s；vLLM 版 1,853 s）、`8k` 约 51 分钟（3050 s）；
-  见 [configuration.md](configuration.md) 第 5 节。
+- 冷启动：第一次启动要编译全部图，`1m` 约 53 分钟（3170 s；vLLM 版 1,853 s）、`8k` 约 51 分钟（3050 s），从 `scripts/serve.sh`
+  开始到 ready（[results/bench_summary.md](../results/bench_summary.md) 第 3、4 节）；见 [configuration.md](configuration.md) 第 5 节。
 - `8k` 的 prefill chunk 默认是 2048 token；`--chunked-prefill-size` 改为 4096 是可选参数，不是默认，打开前请自行测量（收益与代价见
   [configuration.md](configuration.md) 第 2 节"可选的性能参数（默认关闭）"）。
 - 一次调用超过 64 行的 decode attention 拆成多次调用（只影响 DFlash 16 条并发的 verify 图）。

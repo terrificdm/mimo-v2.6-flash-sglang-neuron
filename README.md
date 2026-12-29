@@ -83,7 +83,10 @@ previous release of this repository.
   1.42 → 0.25 s, image / video / audio TTFT about 1.25 → 0.3 s.
 - **Decode**: a step of at most 4 rows runs only the local experts its rows selected (TPOT at concurrency 1: 17.6 →
   13.1 ms).
-- **Startup**: the warm-up queues the graph compiles first; first start `1m` 5,560 → 3,170 s, `8k` 4,475 → 3,050 s.
+- **Startup**: the warm-up queues the graph compiles first; first start `1m` 5,560 → 3,170 s, `8k` 4,475 → 3,050 s
+  (empty compile cache; previous release from the server container start to ready,
+  [results/validation.md](results/validation.md) section 1; this release from `scripts/serve.sh` to ready,
+  [results/bench_summary.md](results/bench_summary.md) section 3).
 
 ## Prerequisites
 

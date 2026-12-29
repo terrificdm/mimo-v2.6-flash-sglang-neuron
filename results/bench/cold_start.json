@@ -1,0 +1,14 @@
+{
+  "description": "Empty-cache start times of this release (plugin tree below), one start per configuration. The 'drill' rows come from one from-scratch deployment that followed README (image built with scripts/setup.sh, empty compile cache); the time is the value scripts/wait_ready.sh prints ('ready (N s since serve.sh)'), from the start of scripts/serve.sh to ready, including container creation, plugin install and SGLang warmup. The 'session' rows come from one start per configuration on an image built from the same docker/Dockerfile instructions, each with an empty compile cache; the time is from the start of the server container to ready. start / ready are UTC. start and ready are whole-second log times; ready_seconds is the reading itself, so their difference can be 1 s off it.",
+  "plugin_tree_hash": "283aae025ef454b72d21c523eddb34e415715dc1",
+  "entries": [
+    {"profile": "1m", "spec": "mtp3", "ready_seconds": 3170, "basis": "drill", "start": "2026-12-27T21:12:10Z", "ready": "2026-12-27T22:05:01Z"},
+    {"profile": "1m", "spec": "off", "ready_seconds": 3024, "basis": "session", "start": "2026-12-27T22:57:49Z", "ready": "2026-12-27T23:48:13Z"},
+    {"profile": "8k", "spec": "mtp3", "ready_seconds": 3050, "basis": "drill", "start": "2026-12-27T22:05:55Z", "ready": "2026-12-27T22:56:45Z"},
+    {"profile": "8k", "spec": "mtp2", "ready_seconds": 3026, "basis": "session", "start": "2026-12-28T00:41:01Z", "ready": "2026-12-28T01:31:27Z"},
+    {"profile": "8k", "spec": "mtp1", "ready_seconds": 2966, "basis": "session", "start": "2026-12-27T23:49:54Z", "ready": "2026-12-28T00:39:20Z"},
+    {"profile": "8k", "spec": "dflash", "ready_seconds": 3031, "basis": "session", "start": "2026-12-28T01:33:10Z", "ready": "2026-12-28T02:23:41Z"},
+    {"profile": "8k", "spec": "off", "ready_seconds": 2962, "basis": "session", "start": "2026-12-28T02:25:27Z", "ready": "2026-12-28T03:14:49Z"},
+    {"profile": "8k-host", "spec": "off", "ready_seconds": 2786, "basis": "session", "start": "2026-12-28T03:16:21Z", "ready": "2026-12-28T04:02:47Z"}
+  ]
+}

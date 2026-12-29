@@ -73,7 +73,9 @@ server 运行在官方 SGLang Neuron 容器镜像（按 digest 固定）加三�
 - **短提示**：prefill 整页写 KV，去掉了填充 chunk 的慢路径。自然文本 TTFT 1.42 → 0.25 s，图像 / 视频 / 音频 TTFT 约
   1.25 → 0.3 s。
 - **decode**：不超过 4 行的一步只运行本行选中的本地专家（单并发 TPOT 17.6 → 13.1 ms）。
-- **启动**：warm-up 先把图的编译排进队列；首次启动 `1m` 5,560 → 3,170 s，`8k` 4,475 → 3,050 s。
+- **启动**：warm-up 先把图的编译排进队列；首次启动 `1m` 5,560 → 3,170 s，`8k` 4,475 → 3,050 s（空编译缓存；上一版从启动
+  server 容器到 ready，[results/validation.md](results/validation.md) 第 1 节；当前版本从 `scripts/serve.sh` 开始到 ready，
+  [results/bench_summary.md](results/bench_summary.md) 第 3 节）。
 
 ## 前提条件
 
